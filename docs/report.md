@@ -435,3 +435,42 @@ Open follow-ups:
   applying/resetting learned trims, or introduce an explicit tuning session).
 - Decide how a future bank-2-aware VE Analyze correction should select/combine
   STFT banks; this change preserves the existing bank-1 behavior.
+
+## 2026-12-02 - Refresh Java console and tools from the approved Lima ref
+
+What: Migrated the scoped Java console and Java tools changes from the approved
+ref, including tracked resources, tests, and supporting build and bundle files.
+No firmware runtime source or submodule gitlinks were transferred.
+
+Key decisions and why:
+- Kept the transfer limited to the approved Java and support-file paths; source
+  report and MCP README changes were intentionally excluded.
+- Updated both the console and updater version constants to 20261202, since the
+  migration includes updater behavior changes.
+
+Validation:
+- Binary-safe ref patch applied to the clean migration worktree.
+- Independent review confirmed 778 transferred paths: 773 source-identical files,
+  two version-only overrides, and three deletions. All gitlink revisions retained.
+- Console and updater shadow JARs built successfully. Supporting shell scripts
+  passed bash syntax checks; the combined diff passed git diff --check.
+- Selected host suites executed 3290 tests: four failures and six skips.
+  INI, shared I/O, configuration generators, MSQ, updater, connectivity,
+  ECU shared/I/O, core UI, models, pinout helper, TS plugin, enum tooling,
+  and MCP suites passed. ECU I/O required an isolated test user.home because
+  an existing TunerStudio cache entry satisfied two intentional missing-INI cases.
+- Four UI assertions remain failing: narrow calibration editor width, two native
+  detach-button hover cases, and narrow firmware-branch-switch layout. Relevant
+  production code and tests are unchanged from the source ref; no matched source
+  baseline was run, so these are not claimed as proven pre-existing failures.
+- OBD Codes remains hidden by default. Submodule content is clean when exFAT
+  executable-bit differences are ignored; no dependency revisions were changed.
+
+Open follow-ups:
+- Resolve or qualify the four UI failures before claiming fully passing tests.
+- Qualify generator output against production firmware: Java output scaling
+  changes can alter generated Lua values despite unchanged firmware inputs.
+- Full bundles, generated C/C++ compilation, native PCAN runtime/platform delivery,
+  and hardware were not validated. Review noted existing native-library bundle
+  omissions, an arm64-only macOS bridge, and missing library-path forwarding on
+  updater restart; these were not expanded into unrelated fixes.
