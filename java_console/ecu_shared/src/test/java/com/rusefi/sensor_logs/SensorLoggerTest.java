@@ -22,6 +22,7 @@ import java.util.BitSet;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
@@ -50,9 +51,25 @@ class SensorLoggerTest {
         log.writeSensorLogLineChecked();
         log.close();
         ByteBuffer data = ByteBuffer.wrap(output.toByteArray()).order(ByteOrder.BIG_ENDIAN);
-        assertEquals(1, data.getShort(22));
-        assertEquals("RPM", readFieldName(data, 0));
-        assertEquals(1234, data.getShort(data.getInt(16) + 4));
+        assertEquals(2, data.getShort(22));
+        assertEquals("Time", readFieldName(data, 0));
+        assertEquals("RPM", readFieldName(data, 1));
+        assertEquals(1234, data.getShort(data.getInt(16) + ROW_HEADER));
+    }
+
+    /** [tag:image_byte_order] output channel bytes are in the byte order declared by the controller's ini */
+    @Test
+    void bigEndianOutputChannel() throws Exception {
+        String text = "[MegaTune]\nsignature = test\n[Constants]\nendianness = big\npageSize = 0\n"
+                + "pageReadCommand = R\nochBlockSize = 2\n"
+                + "[OutputChannels]\nRPMValue = scalar, U16, 0, \"RPM\", 1, 0\n"
+                + "[Datalog]\nentry = RPMValue, \"RPM\", int, \"%d\"\n";
+        Path iniPath = tempDir.resolve("bigEndian.ini");
+        Files.writeString(iniPath, text);
+        IniFileModel ini = IniFileReaderUtil.readIniFile(iniPath.toString());
+        assertEquals(ByteOrder.BIG_ENDIAN, ini.getByteOrder());
+        CustomBinaryLogEntry rpm = SensorLogger.getOutputChannels(ini).get(0);
+        assertEquals(1234, rpm.getValue(new byte[]{0, 4, (byte) 0xd2}));
     }
 
     @Test
@@ -79,14 +96,15 @@ class SensorLoggerTest {
         log.writeSensorLogLineChecked();
         log.close();
         ByteBuffer data = ByteBuffer.wrap(output.toByteArray()).order(ByteOrder.BIG_ENDIAN);
-        assertEquals(4, data.getShort(22), "No duplicate MAP alias or unsupported computed channels");
-        assertEquals("CLT", readFieldName(data, 0));
-        assertEquals("Error: CLT", readFieldName(data, 1));
-        assertEquals("MAP", readFieldName(data, 2));
-        assertEquals("rawClt", readFieldName(data, 3), "Unlisted channels retain their original case");
-        assertEquals(0.01f, data.getFloat(24 + 46));
-        assertEquals(0.1f, data.getFloat(24 + 2 * 89 + 46));
-        data.position(data.getInt(16) + 4);
+        assertEquals(5, data.getShort(22), "No duplicate MAP alias or unsupported computed channels");
+        assertEquals("Time", readFieldName(data, 0), "the writer's own, not the .ini's host-only channel");
+        assertEquals("CLT", readFieldName(data, 1));
+        assertEquals("Error: CLT", readFieldName(data, 2));
+        assertEquals("MAP", readFieldName(data, 3));
+        assertEquals("rawClt", readFieldName(data, 4), "Unlisted channels retain their original case");
+        assertEquals(0.01f, data.getFloat(24 + 89 + 46));
+        assertEquals(0.1f, data.getFloat(24 + 3 * 89 + 46));
+        data.position(data.getInt(16) + ROW_HEADER);
         assertEquals(-123, data.getShort());
         assertEquals(1, data.get());
         assertEquals(1000, data.getShort());
@@ -148,9 +166,10 @@ class SensorLoggerTest {
         assertArrayEquals(tune, MlgTune.read(file));
 
         ByteBuffer data = ByteBuffer.wrap(Files.readAllBytes(file)).order(ByteOrder.BIG_ENDIAN);
-        assertEquals(5, data.getShort(22));
-        assertEquals("MAP", readFieldName(data, 4));
-        data.position(data.getInt(16) + 4);
+        assertEquals(6, data.getShort(22));
+        assertEquals("Time", readFieldName(data, 0));
+        assertEquals("MAP", readFieldName(data, 5));
+        data.position(data.getInt(16) + ROW_HEADER);
         assertEquals(42, data.getShort());
         assertEquals(7, data.get());
         assertEquals(1, data.get());
@@ -160,6 +179,88 @@ class SensorLoggerTest {
         data.get();
         assertFalse(data.hasRemaining(), "Only the generation-matched full snapshot should be logged");
     }
+
+    /** The duration a log viewer reads from the rows, known at stop without reading the file. */
+    @Test
+    void recordingDurationRunsFromTheFirstToTheLastRow() throws Exception {
+        BinaryProtocol protocol = mock(BinaryProtocol.class);
+        IniFileModel ini = mock(IniFileModel.class);
+        ScalarIniField rpm = new ScalarIniField("rpm", 0, "RPM", FieldType.UINT16, 1, "0", 0);
+        Map<String, IniField> outputChannels = new LinkedHashMap<>();
+        outputChannels.put("rpm", rpm);
+        when(protocol.getIniFileNullable()).thenReturn(ini);
+        when(ini.getAllOutputChannels()).thenReturn(outputChannels);
+        when(ini.getGauges()).thenReturn(Collections.emptyMap());
+        when(ini.getOutputChannel("rpm")).thenReturn(rpm);
+
+        AtomicLong now = new AtomicLong(1000);
+        SensorLogger logger = new SensorLogger(() -> protocol, now::get);
+        assertTrue(Double.isNaN(logger.getLastRecordingSeconds()), "nothing recorded yet");
+        try {
+            assertTrue(logger.start(tempDir.resolve("timed.mlg").toFile()));
+            SensorCentral sensorCentral = SensorCentral.getInstance();
+            long generation = sensorCentral.getOutputChannelDemand().getGeneration();
+            byte[] response = {0, 0, 3, -24};
+            BitSet valid = new BitSet(response.length - 1);
+            valid.set(0, response.length - 1);
+            for (long time : new long[]{1000, 1100, 3350}) {
+                now.set(time);
+                sensorCentral.grabSensorValues(new OutputChannelSnapshot(
+                        response, valid, Collections.emptySet(), generation, true), ini, null);
+            }
+            assertTrue(Double.isNaN(logger.getLastRecordingSeconds()), "known once the recording stops");
+        } finally {
+            logger.stop();
+        }
+        assertEquals(2.35, logger.getLastRecordingSeconds(), 1e-9);
+    }
+
+    /** A profile only decides which fields go into the file; the rows still match the header. */
+    @Test
+    void profileRecordsOnlyItsSignals() throws Exception {
+        BinaryProtocol protocol = mock(BinaryProtocol.class);
+        IniFileModel ini = mock(IniFileModel.class);
+        ScalarIniField rpm = new ScalarIniField("RPMValue", 0, "RPM", FieldType.UINT16, 1, "0", 0);
+        ScalarIniField clt = new ScalarIniField("coolant", 2, "C", FieldType.INT16, 1, "0", 0);
+        ScalarIniField map = new ScalarIniField("MAPValue", 4, "kPa", FieldType.UINT16, 1, "0", 0);
+        Map<String, IniField> outputChannels = new LinkedHashMap<>();
+        outputChannels.put("RPMValue", rpm);
+        outputChannels.put("coolant", clt);
+        outputChannels.put("MAPValue", map);
+        when(protocol.getIniFileNullable()).thenReturn(ini);
+        when(ini.getAllOutputChannels()).thenReturn(outputChannels);
+
+        LoggingProfile profile = new LoggingProfiles(new com.rusefi.core.preferences.storage.Node(), null).create("Short");
+        profile.add("coolant");
+        SensorLogger logger = new SensorLogger(() -> protocol);
+        Path file = tempDir.resolve("profile.mlg");
+        try {
+            assertTrue(logger.start(file.toFile(), null, profile));
+            SensorCentral sensorCentral = SensorCentral.getInstance();
+            long generation = sensorCentral.getOutputChannelDemand().getGeneration();
+            assertTrue(sensorCentral.getOutputChannelDemand().isFull(), "the ECU is read the same way");
+            byte[] response = {0, -24, 3, 85, 0, 100, 0};
+            BitSet valid = new BitSet(response.length - 1);
+            valid.set(0, response.length - 1);
+            sensorCentral.grabSensorValues(new OutputChannelSnapshot(
+                    response, valid, Collections.emptySet(), generation, true), ini, null);
+        } finally {
+            logger.stop();
+        }
+
+        ByteBuffer data = ByteBuffer.wrap(Files.readAllBytes(file)).order(ByteOrder.BIG_ENDIAN);
+        assertEquals(3, data.getShort(22));
+        assertEquals("Time", readFieldName(data, 0), "in every profile");
+        assertEquals("RPMValue", readFieldName(data, 1));
+        assertEquals("coolant", readFieldName(data, 2));
+        data.position(data.getInt(16) + ROW_HEADER);
+        assertEquals(1000, data.getShort());
+        assertEquals(85, data.getShort());
+        assertEquals(1, data.remaining(), "only the checksum follows");
+    }
+
+    /** [tag:mlg_time_field] block type, counter and timestamp, then the float Time every row starts with */
+    private static final int ROW_HEADER = 4 + 4;
 
     private static String readFieldName(ByteBuffer data, int index) {
         byte[] name = new byte[34];
