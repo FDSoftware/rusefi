@@ -10,6 +10,8 @@ import com.rusefi.io.LinkManager;
 import com.rusefi.io.UpdateOperationCallbacks.FirmwareProgress;
 import com.rusefi.io.serial.SerialIoStream;
 import com.rusefi.io.tcp.LocalReadOnlyEcuServer;
+import com.rusefi.io.tcp.LocalReadOnlyEcuServer.TuneVerification;
+import com.rusefi.io.tcp.LocalReadOnlyEcuServer.TuneVerificationFailure;
 import com.rusefi.io.tcp.LocalSupportRelayOwner;
 import com.rusefi.io.tcp.LocalSupportRelaySession;
 import com.rusefi.io.tcp.LocalSupportRelayTunnel;
@@ -19,8 +21,7 @@ import com.rusefi.ui.startup.SupportCredentialFont;
 import javax.swing.*;
 import java.io.IOException;
 import java.awt.*;
-import java.awt.event.WindowAdapter;
-import java.awt.event.WindowEvent;
+import java.awt.event.HierarchyEvent;
 import java.lang.reflect.InvocationTargetException;
 import java.net.Socket;
 import java.net.URI;
@@ -31,10 +32,13 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.function.BiPredicate;
+import java.util.function.BooleanSupplier;
+import java.util.function.Function;
 
 /** Shows the owner's pairing credentials, then hands ongoing session controls to the main window. */
-final class LocalSupportPairingDialog extends JDialog {
+final class LocalSupportPairingDialog {
     private static final String TUNER_DISCONNECTED = "The remote tuner disconnected.";
+    private static final String SESSION_EXPIRED = "Remote support session expired. Share the ECU again for a new code.";
 
     private final JLabel status = new JLabel("Creating your support session…");
     private final JTextField code = pairingField();
@@ -44,7 +48,8 @@ final class LocalSupportPairingDialog extends JDialog {
     private final JButton end = new JButton("End Session");
     private final JButton review = new JButton("Review ECU Tune");
     private final JPanel banner = new JPanel(new BorderLayout(12, 0));
-    private final Timer deadline = new Timer(0, e -> endSession("Remote support session expired."));
+    private final JPanel pairingPanel = new JPanel(new GridBagLayout());
+    private final Timer deadline = new Timer(0, e -> endSession(SESSION_EXPIRED));
     private final Timer tuneCheck = new Timer(Timeouts.READ_IMAGE_TIMEOUT + 15_000,
         e -> endSession("The remote tuner couldn’t finish loading the ECU tune. Start a new session to try again."));
     private final Timer reconnectCheck = new Timer(500, e -> checkReconnect());
@@ -74,16 +79,15 @@ final class LocalSupportPairingDialog extends JDialog {
     private volatile boolean ending;
     private boolean finished;
     private boolean dismissed;
+    private Runnable closePairingPanel;
 
-    LocalSupportPairingDialog(Frame parent, URI backend, LocalReadOnlyEcuServer server, LinkManager link, ConsoleUI console,
+    LocalSupportPairingDialog(Frame parent, LocalReadOnlyEcuServer server, LinkManager link, ConsoleUI console,
                               Consumer<JComponent> onBanner, Runnable onClose,
                               BiPredicate<BinaryProtocol, Consumer<FirmwareProgress>> startFirmwareUpdate) {
-        super(parent, "Remote ECU Support", Dialog.ModalityType.APPLICATION_MODAL);
         this.parent = parent;
         this.server = server;
         this.link = link;
-        BinaryProtocol initialEcu = link.getBinaryProtocol();
-        sharedEcu = initialEcu;
+        sharedEcu = link.getBinaryProtocol();
         sharedPort = link.getLastTriedPort();
         this.console = console;
         this.onBanner = onBanner;
@@ -118,12 +122,16 @@ final class LocalSupportPairingDialog extends JDialog {
         form.add(cancel);
         StartupCard card = new StartupCard();
         card.addRow(form, 0);
-        card.installInFullScreen(this);
-        setDefaultCloseOperation(DO_NOTHING_ON_CLOSE);
-        addWindowListener(new WindowAdapter() {
-            @Override
-            public void windowClosing(WindowEvent e) {
-                stopSupport();
+        pairingPanel.add(card);
+        pairingPanel.registerKeyboardAction(e -> stopSupport(), KeyStroke.getKeyStroke("ESCAPE"),
+            JComponent.WHEN_ANCESTOR_OF_FOCUSED_COMPONENT);
+        pairingPanel.addHierarchyListener(e -> {
+            if ((e.getChangeFlags() & HierarchyEvent.SHOWING_CHANGED) != 0 && !pairingPanel.isShowing()) {
+                SwingUtilities.invokeLater(() -> {
+                    if (closePairingPanel != null && !pairingPanel.isShowing()) {
+                        stopSupport();
+                    }
+                });
             }
         });
 
@@ -146,7 +154,14 @@ final class LocalSupportPairingDialog extends JDialog {
         banner.add(heading, BorderLayout.WEST);
         banner.add(bannerStatus, BorderLayout.CENTER);
         banner.add(actions, BorderLayout.EAST);
+    }
 
+    boolean show(URI backend, Function<JComponent, Runnable> host) {
+        closePairingPanel = host.apply(pairingPanel);
+        if (closePairingPanel == null) {
+            return false;
+        }
+        BinaryProtocol initialEcu = sharedEcu;
         startWorker("support pairing", () -> {
             try {
                 LocalSupportRelaySession created = LocalSupportRelaySession.create(backend);
@@ -158,11 +173,22 @@ final class LocalSupportPairingDialog extends JDialog {
             } catch (Exception e) {
                 SwingUtilities.invokeLater(() -> {
                     if (!ending) {
-                        finish("Couldn’t connect to the support relay. Check the relay and try again.");
+                        finish(e instanceof LocalSupportRelaySession.RateLimitedException
+                            ? "Too many new support sessions. Wait before sharing your ECU again."
+                            : "Couldn’t start remote support. Check your internet connection and try again.");
                     }
                 });
             }
         });
+        return true;
+    }
+
+    private void hidePairingPanel() {
+        Runnable close = closePairingPanel;
+        closePairingPanel = null;
+        if (close != null) {
+            close.run();
+        }
     }
 
     private static JTextField pairingField() {
@@ -190,6 +216,8 @@ final class LocalSupportPairingDialog extends JDialog {
         password.setText(created.getPassword());
         code.setVisible(true);
         password.setVisible(true);
+        code.requestFocusInWindow();
+        code.selectAll();
         expiry.setText("Ends on " + LocalSupportRelaySession.formatEndTime(created.getExpiresAt()));
         long remaining = Duration.between(Instant.now(), created.getExpiresAt()).toMillis();
         deadline.setInitialDelay((int) Math.max(0, Math.min(remaining, LocalSupportRelaySession.MAX_SESSION_MILLIS)));
@@ -229,7 +257,8 @@ final class LocalSupportPairingDialog extends JDialog {
                 endAfterTunerDisconnect();
             } else if (message.startsWith("owner-relay-ended") || "owner-relay-reconnect-failed".equals(message)) {
                 finish("owner-relay-ended:4001".equals(message)
-                    ? "Remote support session expired." : "Lost the connection to the support relay.");
+                    ? SESSION_EXPIRED
+                    : "Lost the support relay connection. Check your internet connection before sharing again.");
             }
         });
     }
@@ -359,47 +388,78 @@ final class LocalSupportPairingDialog extends JDialog {
             return;
         }
         tuningRequested = true;
+        tuneCheck.stop();
         BinaryProtocol expected = link.getBinaryProtocol();
         Socket socket = tuneReadSocket;
         LocalSupportRelayOwner relay = owner;
+        TuneHandoff handoff = new TuneHandoff(socket);
         startWorker("verify support tune", () -> {
             try {
-                String requestId = ending ? null : server.prepareTuning(socket, expected,
-                    LocalSupportRelaySession.MAX_SESSION_MILLIS, new TuneHandoff(socket));
-                SwingUtilities.invokeLater(() -> finishTuneVerification(relay, socket, requestId));
+                if (!ending) {
+                    TuneVerification result = server.verifyTuneForGrant(socket, expected,
+                        LocalSupportRelaySession.MAX_SESSION_MILLIS, handoff);
+                    SwingUtilities.invokeLater(() -> finishTuneVerification(relay, handoff, result));
+                }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             }
         });
     }
 
-    private void finishTuneVerification(LocalSupportRelayOwner relay, Socket socket, String requestId) {
-        if (ending || !relay.ownsEcuSocket(socket)) {
-            server.cancelPendingTuning(socket, requestId);
+    private void finishTuneVerification(LocalSupportRelayOwner relay, TuneHandoff handoff, TuneVerification result) {
+        Socket socket = handoff.socket;
+        if (ending || recovering || !relay.ownsEcuSocket(socket)) {
+            server.cancelPendingTuning(socket, result.requestId);
             return;
         }
         // The local gate is held now. Check for workspace edits made while it was being acquired.
         String reason = console.remoteTuningBlockReason();
-        if (requestId != null && reason == null && relay.grantSessionTuning(socket, requestId, startFirmwareUpdate != null)) {
+        if (result.requestId != null && reason == null
+                && relay.grantSessionTuning(socket, result.requestId, startFirmwareUpdate != null)) {
+            handoff.grantRequested = true;
             return;
         }
-        server.cancelPendingTuning(socket, requestId);
-        if (!recovered) {
-            endSession("Couldn’t verify that both Consoles have the current ECU tune. Start a new session to try again.");
-        } else if (reason != null) {
+        server.cancelPendingTuning(socket, result.requestId);
+        if (recovered && reason != null) {
             tuningRequested = false;
             requestTuning();
         } else {
-            reconnectCheck.stop();
-            showConnectedBanner("Tuner reconnected · View only. Couldn’t verify the current ECU tune.");
+            showTuningUnavailable(socket, reason != null ? reason : verificationMessage(result.failure));
+        }
+    }
+
+    private void showTuningUnavailable(Socket socket, String message) {
+        reconnectCheck.stop();
+        owner.notifyTuningUnavailable(socket);
+        showConnectedBanner("Tuner connected · View only. " + message);
+    }
+
+    private static String verificationMessage(TuneVerificationFailure failure) {
+        if (failure == null) {
+            return "Couldn’t send editing permission to the tuner. Check the relay connection.";
+        }
+        switch (failure) {
+            case CONNECTION_CHANGED:
+                return "The ECU or tuner connection changed during verification.";
+            case ECU_BUSY:
+                return "The ECU connection was busy during verification. Finish any ECU operations before sharing again.";
+            case NO_CRC_REPLY:
+                return "The ECU didn’t return a valid tune checksum after 3 attempts. Check its connection.";
+            case OWNER_TUNE_MISMATCH:
+                return "The owner’s tune differs from ECU RAM. Reload the tune from the ECU before sharing again.";
+            case OPERATOR_TUNE_MISMATCH:
+                return "The tuner’s tune is out of date. End this session and share again to reload it.";
+            default:
+                throw new AssertionError(failure);
         }
     }
 
     private final class TuneHandoff implements LocalReadOnlyEcuServer.TuningListener {
         private final Socket socket;
-        private BinaryProtocol protocol;
-        private ConfigurationImage image;
-        private ConfigurationImage burnedBaseline;
+        private final AtomicBoolean refreshQueued = new AtomicBoolean();
+        private volatile VerifiedTune latest;
+        private ConfigurationImage lastMirroredImage; // EDT only
+        private boolean grantRequested; // EDT only
 
         private TuneHandoff(Socket socket) {
             this.socket = socket;
@@ -413,7 +473,7 @@ final class LocalSupportPairingDialog extends JDialog {
                     if (!recovering && owner.ownsEcuSocket(socket)) {
                         tuningActive = true;
                         reconnectCheck.stop();
-                        showConnectedBanner("Tuner connected · Local editing paused");
+                        showConnectedBanner("Tuner connected · Live changes in Tuning · Local editing paused");
                     }
                 }
             });
@@ -421,37 +481,51 @@ final class LocalSupportPairingDialog extends JDialog {
 
         @Override
         public void tuneChanged(BinaryProtocol ecu, ConfigurationImage configuration, boolean burned) {
-            protocol = ecu;
-            image = configuration;
-            if (burned) {
-                burnedBaseline = configuration;
+            VerifiedTune previous = latest;
+            latest = new VerifiedTune(ecu, configuration, burned ? configuration : previous == null ? null : previous.burned);
+            // A burst of chunks only needs the newest verified image. Never hold up the ECU reply for Swing.
+            if (refreshQueued.compareAndSet(false, true)) {
+                SwingUtilities.invokeLater(() -> {
+                    refreshQueued.set(false);
+                    if (!ending && !link.needsRemoteTuneReview() && owner.ownsEcuSocket(socket)) {
+                        mirror(latest);
+                    }
+                });
             }
+        }
+
+        private boolean mirror(VerifiedTune tune) {
+            if (console.adoptRemoteTune(tune.ecu, tune.image, tune.burned, false, lastMirroredImage)) {
+                lastMirroredImage = tune.image;
+                return true;
+            }
+            return false;
         }
 
         @Override
         public boolean adoptTune() {
+            VerifiedTune tune = latest;
             // USB recovery reads a fresh tune before granting again. An acknowledged write needs
             // no adoption into the dead connection; uncertain writes still require owner review.
-            return image == null || protocol.isClosed() && owner.isEcuPaused()
-                || adoptOnEdt(protocol, image, burnedBaseline, false);
+            return tune == null || tune.ecu.isClosed() && owner.isEcuPaused() || onEdt(() -> mirror(tune));
         }
 
         @Override
         public void tuningEnded() {
             SwingUtilities.invokeLater(() -> {
-                if (!ending && (recovering || owner.isEcuPaused() || recovered && !owner.ownsEcuSocket(socket))) {
+                // Failed preparation is reported by finishTuneVerification. Still refresh the handoff actions.
+                if (grantRequested && !ending
+                        && (recovering || owner.isEcuPaused() || recovered && !owner.ownsEcuSocket(socket))) {
                     startFirmwareUpdateAfterHandoff();
-                } else if (!ending) {
+                } else if (grantRequested && !ending) {
                     if (!Instant.now().isBefore(session.getExpiresAt())) {
-                        finish("Remote support session expired.");
+                        finish(SESSION_EXPIRED);
                     } else if (tuningActive) {
                         // The relay can withdraw the grant before reporting the peer disconnect.
                         endAfterTunerDisconnect();
-                    } else if (!recovered) {
-                        endSession("Couldn’t enable remote tuning. Start a new session to try again.");
-                    } else if (tuningRequested && reconnectCheck.isRunning()) {
-                        reconnectCheck.stop();
-                        showConnectedBanner("Tuner reconnected · View only. Couldn’t enable tuning access.");
+                    } else if (owner.ownsEcuSocket(socket)) {
+                        owner.revokeLease();
+                        showTuningUnavailable(socket, "The relay didn’t confirm editing permission.");
                     }
                 }
                 refreshBannerActions();
@@ -463,12 +537,24 @@ final class LocalSupportPairingDialog extends JDialog {
         }
     }
 
+    private static final class VerifiedTune {
+        final BinaryProtocol ecu;
+        final ConfigurationImage image;
+        final ConfigurationImage burned;
+
+        private VerifiedTune(BinaryProtocol ecu, ConfigurationImage image, ConfigurationImage burned) {
+            this.ecu = ecu;
+            this.image = image;
+            this.burned = burned;
+        }
+    }
+
     private void showConnectedBanner(String message) {
         tuneCheck.stop();
         bannerStatus.setText(message + "  ·  Ends on " + LocalSupportRelaySession.formatEndTime(session.getExpiresAt()));
         refreshBannerActions();
+        hidePairingPanel();
         onBanner.accept(banner);
-        dispose();
     }
 
     private void refreshBannerActions() {
@@ -551,8 +637,8 @@ final class LocalSupportPairingDialog extends JDialog {
         }
         bannerStatus.setText(message);
         refreshBannerActions();
+        hidePairingPanel();
         onBanner.accept(banner);
-        dispose();
         startFirmwareUpdateAfterHandoff();
     }
 
@@ -610,14 +696,15 @@ final class LocalSupportPairingDialog extends JDialog {
             return;
         }
         JDialog waiting = new JDialog(parent, "Reading ECU Tune", Dialog.ModalityType.APPLICATION_MODAL);
-        waiting.setDefaultCloseOperation(DO_NOTHING_ON_CLOSE);
+        waiting.setDefaultCloseOperation(WindowConstants.DO_NOTHING_ON_CLOSE);
         waiting.add(new JLabel("Reading and checking the ECU tune…"));
         waiting.pack();
         waiting.setLocationRelativeTo(parent);
         SwingUtilities.invokeLater(() -> link.execute(() -> {
             boolean reviewed = false;
             try {
-                reviewed = link.reviewRemoteTune(protocol, image -> adoptOnEdt(protocol, image, null, true));
+                reviewed = link.reviewRemoteTune(protocol,
+                    image -> onEdt(() -> console.adoptRemoteTune(protocol, image, null, true, null)));
             } finally {
                 boolean success = reviewed;
                 SwingUtilities.invokeLater(() -> {
@@ -632,12 +719,10 @@ final class LocalSupportPairingDialog extends JDialog {
         waiting.setVisible(true);
     }
 
-    private boolean adoptOnEdt(BinaryProtocol protocol, ConfigurationImage image, ConfigurationImage burnedBaseline,
-                               boolean replaceLocalTune) {
+    private static boolean onEdt(BooleanSupplier action) {
         AtomicBoolean adopted = new AtomicBoolean();
         try {
-            SwingUtilities.invokeAndWait(() ->
-                adopted.set(console.adoptRemoteTune(protocol, image, burnedBaseline, replaceLocalTune)));
+            SwingUtilities.invokeAndWait(() -> adopted.set(action.getAsBoolean()));
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         } catch (InvocationTargetException ignored) {
@@ -665,7 +750,7 @@ final class LocalSupportPairingDialog extends JDialog {
         if (owner != null) {
             owner.close();
         }
-        dispose();
+        hidePairingPanel();
         onBanner.accept(null);
         onClose.run();
     }

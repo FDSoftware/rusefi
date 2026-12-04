@@ -6,6 +6,7 @@ import java.io.IOException;
 import java.net.Socket;
 import java.net.URI;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 
 /** Keeps a session's owner tunnel available after an in-flight operator detach. */
@@ -115,6 +116,28 @@ public final class LocalSupportRelayOwner implements Closeable {
                 public void onAuthorizationInvalidated(Socket socket) {
                     ownerListener.onAuthorizationInvalidated(socket);
                 }
+
+                @Override
+                public boolean supportsOutputBatch() {
+                    return ownerListener.supportsOutputBatch();
+                }
+
+                @Override
+                public boolean supportsOutputTextBatch() {
+                    return ownerListener.supportsOutputTextBatch();
+                }
+
+                @Override
+                public boolean supportsTelemetryStream() {
+                    return ownerListener.supportsTelemetryStream();
+                }
+
+                @Override
+                public void onTelemetrySubscription(
+                    Socket socket, byte[] ranges, BiConsumer<Long, byte[]> sampleSink
+                ) {
+                    ownerListener.onTelemetrySubscription(socket, ranges, sampleSink);
+                }
             });
     }
 
@@ -133,6 +156,12 @@ public final class LocalSupportRelayOwner implements Closeable {
 
     public synchronized boolean revokeLease() {
         return !closed && tunnel.revokeLease();
+    }
+
+    public synchronized void notifyTuningUnavailable(Socket socket) {
+        if (ownsEcuSocket(socket)) {
+            tunnel.notifyTuningUnavailable();
+        }
     }
 
     public synchronized boolean answerFirmwareReview(Socket socket, boolean approved) {

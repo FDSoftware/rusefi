@@ -1,5 +1,6 @@
 package com.rusefi.io.tcp;
 
+import com.rusefi.binaryprotocol.RemoteSupportOutputBatch;
 import com.rusefi.io.UpdateOperationCallbacks.FirmwareProgress;
 import org.java_websocket.client.WebSocketClient;
 import org.java_websocket.drafts.Draft_6455;
@@ -16,6 +17,7 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.URI;
 import java.nio.ByteBuffer;
+import java.util.Base64;
 import java.util.Collections;
 import java.util.Locale;
 import java.util.UUID;
@@ -27,6 +29,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 
 /**
@@ -34,18 +37,28 @@ import java.util.function.Consumer;
  * Never opens an ECU port; the owner connects to LocalReadOnlyEcuServer instead.
  */
 public final class LocalSupportRelayTunnel implements Closeable {
+    public static final String TUNING_UNAVAILABLE = "{\"type\":\"control\",\"tuningUnavailable\":true}";
     public static final String FIRMWARE_REVIEW_REQUEST = "{\"type\":\"maintenance\",\"action\":\"request-firmware-review\"}";
     public static final String FIRMWARE_REVIEW_APPROVED = "{\"type\":\"maintenance\",\"action\":\"review-approved\"}";
     public static final String FIRMWARE_REVIEW_DECLINED = "{\"type\":\"maintenance\",\"action\":\"review-declined\"}";
     public static final String ECU_PAUSED = "{\"type\":\"transport\",\"action\":\"paused\"}";
     public static final String ECU_RESUMED = "{\"type\":\"transport\",\"action\":\"resumed\"}";
     private static final String ECU_RECONNECT = "{\"type\":\"transport\",\"action\":\"supports-reconnect\"}";
+    private static final String TELEMETRY_CAPABILITY = "{\"type\":\"control\",\"telemetryStream\":1}";
+    // [tag:remote_telemetry_window] Same cumulative credit limit as the relay; separate from binary ACKs.
+    private static final int TELEMETRY_WINDOW = 12;
 
     public interface OwnerListener {
         default void onPeerAttached(Socket socket) { }
         default void onPeerDetached(Socket socket) { }
         default void onLeaseStatus(Socket socket, LeaseStatus status) { }
         default void onAuthorizationInvalidated(Socket socket) { }
+        default boolean supportsOutputBatch() { return false; }
+        default boolean supportsOutputTextBatch() { return false; }
+        default boolean supportsTelemetryStream() { return false; }
+        default void onTelemetrySubscription(
+            Socket socket, byte[] ranges, BiConsumer<Long, byte[]> sampleSink
+        ) { }
     }
 
     public static final class LeaseStatus {
@@ -90,6 +103,18 @@ public final class LocalSupportRelayTunnel implements Closeable {
     private final boolean reconnectable;
     private volatile boolean peerCanReconnect;
     private volatile boolean relaySupportsReconnect;
+    private volatile boolean peerSupportsOutputBatch;
+    private volatile boolean peerSupportsOutputTextBatch;
+    private volatile boolean relaySupportsTelemetryStream;
+    private volatile boolean peerSupportsTelemetryStream;
+    private String telemetryId;
+    private Socket telemetrySocket;
+    private long telemetrySentSequence;
+    private long telemetryAcknowledgedSequence;
+    private String operatorTelemetryId;
+    private long operatorTelemetrySequence;
+    private int operatorTelemetryDataSize;
+    private BiConsumer<Long, byte[]> telemetryReceiver;
     private boolean operatorEcuReady;
     private String ownerResumeId;
     private final ExecutorService localWriter = Executors.newSingleThreadExecutor(r -> {
@@ -206,6 +231,20 @@ public final class LocalSupportRelayTunnel implements Closeable {
                     }
                     return;
                 }
+                JSONObject control = null;
+                try {
+                    Object parsed = new JSONParser().parse(message);
+                    if (parsed instanceof JSONObject) {
+                        control = (JSONObject) parsed;
+                    }
+                } catch (ParseException ignored) {
+                    // Unrecognized text remains available through the compatibility status callback.
+                }
+                boolean telemetryMessage = control != null && "telemetry".equals(control.get("type"));
+                dispatchRelayControl(message, control);
+                if (telemetryMessage || TELEMETRY_CAPABILITY.equals(message)) {
+                    return;
+                }
                 if (owner && ECU_RECONNECT.equals(message)) {
                     peerCanReconnect = true;
                 } else if (!owner && (FIRMWARE_REVIEW_APPROVED.equals(message) || ECU_PAUSED.equals(message))) {
@@ -215,7 +254,6 @@ public final class LocalSupportRelayTunnel implements Closeable {
                         operatorEcuReady = maintenance;
                     }
                 }
-                dispatchRelayControl(message);
                 // The relay sends status/control as text, never ECU bytes.
                 status.accept(message);
                 if (rotateForDetach) {
@@ -277,59 +315,235 @@ public final class LocalSupportRelayTunnel implements Closeable {
         };
     }
 
-    private void dispatchRelayControl(String message) {
-        try {
-            Object parsed = new JSONParser().parse(message);
-            if (!(parsed instanceof JSONObject)) {
+    private void dispatchRelayControl(String message, JSONObject control) {
+        if (control == null) {
+            return;
+        }
+        if ("status".equals(control.get("type")) && control.get("telemetryStream") instanceof Number
+                && ((Number) control.get("telemetryStream")).intValue() == 1) {
+            relaySupportsTelemetryStream = true;
+        }
+        if ("status".equals(control.get("type")) && control.get("peerConnected") instanceof Boolean) {
+            if (owner && Boolean.TRUE.equals(control.get("peerEcuReconnect"))) {
+                peerCanReconnect = true;
+            }
+            if (!owner && reconnectable && !relaySupportsReconnect && Boolean.TRUE.equals(control.get("ecuReconnect"))) {
+                relaySupportsReconnect = true;
+                sendControl(ECU_RECONNECT);
+            }
+            boolean connected = (Boolean) control.get("peerConnected");
+            if (connected) {
+                boolean newlyConnected = !peerConnected;
+                peerConnected = true;
+                if (owner && local != null) {
+                    ownerListener.onPeerAttached(local);
+                    if (newlyConnected && ownerListener.supportsOutputBatch()) {
+                        sendOwnerControl(RemoteSupportOutputBatch.CAPABILITY);
+                    }
+                    if (newlyConnected && ownerListener.supportsOutputTextBatch()) {
+                        sendOwnerControl(RemoteSupportOutputBatch.TEXT_CAPABILITY);
+                    }
+                    if (newlyConnected && ownerListener.supportsTelemetryStream()) {
+                        sendOwnerControl(TELEMETRY_CAPABILITY);
+                    }
+                }
+            } else if (peerConnected || control.get("role") == null) {
+                peerConnected = false;
+                if (owner) {
+                    peerCanReconnect = false;
+                    rotateForDetach = true;
+                    if (local != null) {
+                        ownerListener.onPeerDetached(local);
+                    }
+                }
+                if (!maintenance) {
+                    close();
+                }
+            }
+        } else if (!owner && reconnectable && maintenance && "transport".equals(control.get("type"))
+                && "resume".equals(control.get("action")) && control.get("resumeId") instanceof String) {
+            JSONObject ready = new JSONObject();
+            ready.put("type", "transport");
+            ready.put("action", "ready");
+            ready.put("resumeId", control.get("resumeId"));
+            sendControl(ready.toJSONString());
+        } else if (!owner && RemoteSupportOutputBatch.CAPABILITY.equals(message)) {
+            peerSupportsOutputBatch = true;
+        } else if (!owner && RemoteSupportOutputBatch.TEXT_CAPABILITY.equals(message)) {
+            peerSupportsOutputTextBatch = true;
+        } else if (!owner && TELEMETRY_CAPABILITY.equals(message)) {
+            peerSupportsTelemetryStream = true;
+        } else if (owner && "telemetry".equals(control.get("type"))) {
+            handleOwnerTelemetry(control);
+        } else if (!owner && "telemetry".equals(control.get("type"))) {
+            handleOperatorTelemetry(control);
+        } else if (owner && "transport".equals(control.get("type")) && "resumed".equals(control.get("action"))) {
+            finishOwnerResume(control.get("resumeId"));
+        } else if (owner && "lease".equals(control.get("type")) && control.get("active") instanceof Boolean) {
+            Object expiresAt = control.get("expiresAt");
+            Object requestId = control.get("requestId");
+            ownerListener.onLeaseStatus(local, new LeaseStatus(
+                (Boolean) control.get("active"), expiresAt instanceof String ? (String) expiresAt : null,
+                requestId instanceof String ? (String) requestId : null));
+        }
+    }
+
+    private void handleOwnerTelemetry(JSONObject control) {
+        Object action = control.get("action");
+        Object id = control.get("id");
+        if (!(id instanceof String) || !isUuid((String) id)) {
+            return;
+        }
+        if ("subscribe".equals(action)) {
+            Object encoded = control.get("ranges");
+            if (!(encoded instanceof String) || !relaySupportsTelemetryStream
+                    || !ownerListener.supportsTelemetryStream()) {
                 return;
             }
-            JSONObject control = (JSONObject) parsed;
-            if ("status".equals(control.get("type")) && control.get("peerConnected") instanceof Boolean) {
-                if (owner && Boolean.TRUE.equals(control.get("peerEcuReconnect"))) {
-                    peerCanReconnect = true;
-                }
-                if (!owner && reconnectable && !relaySupportsReconnect && Boolean.TRUE.equals(control.get("ecuReconnect"))) {
-                    relaySupportsReconnect = true;
-                    sendControl(ECU_RECONNECT);
-                }
-                boolean connected = (Boolean) control.get("peerConnected");
-                if (connected) {
-                    peerConnected = true;
-                    if (owner && local != null) {
-                        ownerListener.onPeerAttached(local);
-                    }
-                } else if (peerConnected || control.get("role") == null) {
-                    peerConnected = false;
-                    if (owner) {
-                        peerCanReconnect = false;
-                        rotateForDetach = true;
-                        if (local != null) {
-                            ownerListener.onPeerDetached(local);
-                        }
-                    }
-                    if (!maintenance) {
-                        close();
-                    }
-                }
-            } else if (!owner && reconnectable && maintenance && "transport".equals(control.get("type"))
-                    && "resume".equals(control.get("action")) && control.get("resumeId") instanceof String) {
-                JSONObject ready = new JSONObject();
-                ready.put("type", "transport");
-                ready.put("action", "ready");
-                ready.put("resumeId", control.get("resumeId"));
-                sendControl(ready.toJSONString());
-            } else if (owner && "transport".equals(control.get("type")) && "resumed".equals(control.get("action"))) {
-                finishOwnerResume(control.get("resumeId"));
-            } else if (owner && "lease".equals(control.get("type")) && control.get("active") instanceof Boolean) {
-                Object expiresAt = control.get("expiresAt");
-                Object requestId = control.get("requestId");
-                ownerListener.onLeaseStatus(local, new LeaseStatus(
-                    (Boolean) control.get("active"), expiresAt instanceof String ? (String) expiresAt : null,
-                    requestId instanceof String ? (String) requestId : null));
+            byte[] ranges;
+            try {
+                ranges = Base64.getDecoder().decode((String) encoded);
+            } catch (IllegalArgumentException invalid) {
+                return;
             }
-        } catch (ParseException ignored) {
-            // Unrecognized text remains available through the compatibility status callback.
+            if (RemoteSupportOutputBatch.packedStreamSize(ranges) < 1) {
+                return;
+            }
+            Socket socket;
+            Socket previousSocket;
+            synchronized (this) {
+                socket = local;
+                if (closed || maintenance || socket == null) {
+                    return;
+                }
+                previousSocket = telemetrySocket;
+                clearOwnerTelemetryLocked();
+                telemetryId = (String) id;
+                telemetrySocket = socket;
+                telemetrySentSequence = 0;
+                telemetryAcknowledgedSequence = 0;
+            }
+            if (previousSocket != null) {
+                ownerListener.onTelemetrySubscription(previousSocket, null, null);
+            }
+            ownerListener.onTelemetrySubscription(socket, ranges,
+                (time, data) -> sendTelemetrySample((String) id, socket, time, data));
+        } else if ("stop".equals(action)) {
+            stopOwnerTelemetry((String) id);
+        } else if ("ack".equals(action)) {
+            Object sequence = control.get("seq");
+            if (!isIntegralNumber(sequence)) {
+                return;
+            }
+            synchronized (this) {
+                long seq = ((Number) sequence).longValue();
+                if (telemetryId != null && telemetryId.equals(id) && seq > telemetryAcknowledgedSequence
+                        && seq <= telemetrySentSequence) {
+                    telemetryAcknowledgedSequence = seq;
+                }
+            }
         }
+    }
+
+    private void handleOperatorTelemetry(JSONObject control) {
+        if (!"sample".equals(control.get("action"))) {
+            return;
+        }
+        Object id = control.get("id");
+        Object sequence = control.get("seq");
+        Object time = control.get("time");
+        Object encoded = control.get("data");
+        if (!(id instanceof String) || !isIntegralNumber(sequence) || !isIntegralNumber(time)
+                || !(encoded instanceof String)) {
+            return;
+        }
+        byte[] data;
+        try {
+            data = Base64.getDecoder().decode((String) encoded);
+        } catch (IllegalArgumentException invalid) {
+            return;
+        }
+        long seq = ((Number) sequence).longValue();
+        long timestamp = ((Number) time).longValue();
+        BiConsumer<Long, byte[]> receiver;
+        synchronized (this) {
+            if (operatorTelemetryId == null || !operatorTelemetryId.equals(id)
+                    || seq <= operatorTelemetrySequence || timestamp <= 0
+                    || data.length != operatorTelemetryDataSize) {
+                return;
+            }
+            operatorTelemetrySequence = seq;
+            receiver = telemetryReceiver;
+        }
+        JSONObject ack = new JSONObject();
+        ack.put("type", "telemetry");
+        ack.put("action", "ack");
+        ack.put("id", id);
+        ack.put("seq", seq);
+        sendControl(ack.toJSONString());
+        if (receiver != null) {
+            receiver.accept(timestamp, data);
+        }
+    }
+
+    private void sendTelemetrySample(String id, Socket socket, Long timestamp, byte[] data) {
+        if (timestamp == null || timestamp <= 0 || data == null || data.length < 1
+                || data.length > RemoteSupportOutputBatch.MAX_STREAM_DATA_BYTES) {
+            return;
+        }
+        synchronized (this) {
+            if (closed || maintenance || local != socket || telemetrySocket != socket
+                    || !id.equals(telemetryId)
+                    || telemetrySentSequence - telemetryAcknowledgedSequence >= TELEMETRY_WINDOW) {
+                return;
+            }
+            JSONObject sample = new JSONObject();
+            sample.put("type", "telemetry");
+            sample.put("action", "sample");
+            sample.put("id", id);
+            sample.put("seq", telemetrySentSequence + 1);
+            sample.put("time", timestamp);
+            sample.put("data", Base64.getEncoder().encodeToString(data));
+            if (sendControl(sample.toJSONString())) {
+                telemetrySentSequence++;
+            }
+        }
+    }
+
+    private void stopOwnerTelemetry(String id) {
+        Socket socket;
+        synchronized (this) {
+            if (telemetryId == null || !telemetryId.equals(id)) {
+                return;
+            }
+            socket = telemetrySocket;
+            clearOwnerTelemetryLocked();
+        }
+        ownerListener.onTelemetrySubscription(socket, null, null);
+    }
+
+    private void clearOwnerTelemetryLocked() {
+        telemetryId = null;
+        telemetrySocket = null;
+        telemetrySentSequence = 0;
+        telemetryAcknowledgedSequence = 0;
+    }
+
+    private static boolean isUuid(String id) {
+        try {
+            UUID.fromString(id);
+            return true;
+        } catch (IllegalArgumentException invalid) {
+            return false;
+        }
+    }
+
+    private static boolean isIntegralNumber(Object value) {
+        if (!(value instanceof Number)) {
+            return false;
+        }
+        Number number = (Number) value;
+        return number.doubleValue() == number.longValue();
     }
 
     private void startReader(Socket socket) {
@@ -384,6 +598,10 @@ public final class LocalSupportRelayTunnel implements Closeable {
         return sendOwnerControl("{\"type\":\"lease\",\"action\":\"revoke\"}");
     }
 
+    void notifyTuningUnavailable() {
+        sendOwnerControl(TUNING_UNAVAILABLE);
+    }
+
     public boolean grantLease(String requestId) {
         return grantLease(requestId, 300_000, false);
     }
@@ -424,13 +642,27 @@ public final class LocalSupportRelayTunnel implements Closeable {
         return true;
     }
 
-    private synchronized void enterMaintenance() {
-        maintenance = true;
-        operatorEcuReady = false;
-        ownerResumeId = null;
-        credits.release(); // Wake the old reader so it can observe that its socket was retired.
-        Socket socket = local;
-        local = null;
+    private void enterMaintenance() {
+        Socket socket;
+        Socket telemetryStopSocket = null;
+        synchronized (this) {
+            maintenance = true;
+            operatorEcuReady = false;
+            ownerResumeId = null;
+            credits.release(); // Wake the old reader so it can observe that its socket was retired.
+            socket = local;
+            local = null;
+            if (owner && telemetryId != null) {
+                telemetryStopSocket = telemetrySocket;
+                clearOwnerTelemetryLocked();
+            }
+            operatorTelemetryId = null;
+            telemetryReceiver = null;
+            operatorTelemetrySequence = 0;
+        }
+        if (telemetryStopSocket != null) {
+            ownerListener.onTelemetrySubscription(telemetryStopSocket, null, null);
+        }
         if (socket == null) {
             return;
         }
@@ -457,6 +689,60 @@ public final class LocalSupportRelayTunnel implements Closeable {
 
     public boolean isEcuPaused() {
         return maintenance;
+    }
+
+    public boolean peerSupportsOutputBatch() {
+        return !closed && !maintenance && peerSupportsOutputBatch;
+    }
+
+    public boolean peerSupportsOutputTextBatch() {
+        return !closed && !maintenance && peerSupportsOutputTextBatch;
+    }
+
+    public boolean supportsTelemetryStream() {
+        return !closed && !maintenance && relaySupportsTelemetryStream && peerSupportsTelemetryStream;
+    }
+
+    public synchronized boolean subscribeTelemetry(byte[] ranges, BiConsumer<Long, byte[]> receiver) {
+        if (closed || maintenance || !supportsTelemetryStream()) {
+            return false;
+        }
+        int requestedDataSize = ranges == null ? 0 : RemoteSupportOutputBatch.packedStreamSize(ranges);
+        if (ranges != null && (receiver == null || requestedDataSize < 1)) {
+            return false;
+        }
+        if (operatorTelemetryId != null) {
+            sendTelemetryStop(operatorTelemetryId);
+            operatorTelemetryId = null;
+            telemetryReceiver = null;
+            operatorTelemetrySequence = 0;
+            operatorTelemetryDataSize = 0;
+        }
+        if (ranges == null) {
+            return true;
+        }
+        String id = UUID.randomUUID().toString();
+        JSONObject subscribe = new JSONObject();
+        subscribe.put("type", "telemetry");
+        subscribe.put("action", "subscribe");
+        subscribe.put("id", id);
+        subscribe.put("ranges", Base64.getEncoder().encodeToString(ranges));
+        if (!sendControl(subscribe.toJSONString())) {
+            return false;
+        }
+        operatorTelemetryId = id;
+        operatorTelemetrySequence = 0;
+        operatorTelemetryDataSize = requestedDataSize;
+        telemetryReceiver = receiver;
+        return true;
+    }
+
+    private void sendTelemetryStop(String id) {
+        JSONObject stop = new JSONObject();
+        stop.put("type", "telemetry");
+        stop.put("action", "stop");
+        stop.put("id", id);
+        sendControl(stop.toJSONString());
     }
 
     synchronized boolean resumeOwnerEcu(Socket socket) {
@@ -499,8 +785,16 @@ public final class LocalSupportRelayTunnel implements Closeable {
         credits = new Semaphore(1);
         local = socket;
         maintenance = false;
+        resetOperatorTelemetry();
         startReader(socket);
         return true;
+    }
+
+    private synchronized void resetOperatorTelemetry() {
+        operatorTelemetryId = null;
+        operatorTelemetrySequence = 0;
+        operatorTelemetryDataSize = 0;
+        telemetryReceiver = null;
     }
 
     boolean sendFirmwareProgress(FirmwareProgress progress) {
@@ -544,11 +838,21 @@ public final class LocalSupportRelayTunnel implements Closeable {
 
     @Override
     public void close() {
+        Socket telemetryStopSocket = null;
         synchronized (this) {
             if (closed) {
                 return;
             }
             closed = true;
+            if (owner && telemetryId != null) {
+                telemetryStopSocket = telemetrySocket;
+                clearOwnerTelemetryLocked();
+            }
+            operatorTelemetryId = null;
+            telemetryReceiver = null;
+        }
+        if (telemetryStopSocket != null) {
+            ownerListener.onTelemetrySubscription(telemetryStopSocket, null, null);
         }
         try {
             Socket socket = local;

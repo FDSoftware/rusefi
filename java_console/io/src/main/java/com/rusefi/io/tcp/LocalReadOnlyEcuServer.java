@@ -4,6 +4,7 @@ import com.opensr5.ConfigurationImage;
 import com.rusefi.Timeouts;
 import com.rusefi.binaryprotocol.BinaryProtocol;
 import com.rusefi.binaryprotocol.IoHelper;
+import com.rusefi.binaryprotocol.RemoteSupportOutputBatch;
 import com.rusefi.config.generated.Integration;
 import com.rusefi.io.IoStream;
 import com.rusefi.io.LinkManager;
@@ -22,10 +23,15 @@ import java.util.Arrays;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 
 import static com.rusefi.config.generated.VariableRegistryValues.TS_PROTOCOL;
@@ -36,14 +42,25 @@ import static com.rusefi.config.generated.VariableRegistryValues.TS_PROTOCOL;
  */
 public final class LocalReadOnlyEcuServer implements Closeable {
     private static final int MAX_REQUEST_BYTES = 4096;
+    private static final long TELEMETRY_PERIOD_MS = 50;
     private static final long MAX_GRANT_MS = LocalSupportRelaySession.MAX_SESSION_MILLIS;
     private static final InetAddress LOOPBACK = InetAddress.getLoopbackAddress();
+    private static final ScheduledExecutorService TELEMETRY_TIMER = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread thread = new Thread(r, "owner telemetry timer");
+        thread.setDaemon(true);
+        return thread;
+    });
     private final LinkManager owner;
     private final ServerSocketReference listener;
     private final AtomicReference<Socket> client = new AtomicReference<>();
     private EcuDisconnectWatch ecuDisconnectWatch;
     private Socket tunnelSocket;
     private Socket tunnelPeer;
+    private BinaryProtocol tunnelEcu;
+    private AutoCloseable telemetrySubscription;
+    private ScheduledFuture<?> telemetryTimer;
+    private long telemetryGeneration;
+    private boolean telemetryPollOutstanding;
     private boolean operatorAttached;
     private Integer operatorRamCrc;
     private boolean closed;
@@ -120,6 +137,7 @@ public final class LocalReadOnlyEcuServer implements Closeable {
                 }
                 tunnelSocket = end;
                 tunnelPeer = peer;
+                tunnelEcu = expectedEcu;
                 Thread handler = new Thread(() -> serve(peer, end, expectedEcu, onTuneRead, onEcuLost), "owner support connection");
                 handler.setDaemon(true);
                 handler.start();
@@ -149,6 +167,26 @@ public final class LocalReadOnlyEcuServer implements Closeable {
             }
 
             @Override
+            public boolean supportsOutputBatch() {
+                return true;
+            }
+
+            @Override
+            public boolean supportsOutputTextBatch() {
+                return true;
+            }
+
+            @Override
+            public boolean supportsTelemetryStream() {
+                return true;
+            }
+
+            @Override
+            public void onTelemetrySubscription(Socket socket, byte[] ranges, BiConsumer<Long, byte[]> sink) {
+                updateTelemetrySubscription(socket, ranges, sink);
+            }
+
+            @Override
             public void onLeaseStatus(Socket socket, LocalSupportRelayTunnel.LeaseStatus lease) {
                 try {
                     Instant expiry = lease.isActive() && lease.getExpiresAt() != null
@@ -166,6 +204,7 @@ public final class LocalReadOnlyEcuServer implements Closeable {
             operatorAttached = attached;
             if (!attached) {
                 operatorRamCrc = null;
+                stopTelemetrySubscription();
                 stopTuning();
             }
         }
@@ -175,10 +214,116 @@ public final class LocalReadOnlyEcuServer implements Closeable {
         if (socket == tunnelSocket) {
             operatorAttached = false;
             operatorRamCrc = null;
+            stopTelemetrySubscription();
             stopTuning();
             closeSocket(tunnelPeer);
             tunnelPeer = null;
             tunnelSocket = null;
+            tunnelEcu = null;
+        }
+    }
+
+    private synchronized void updateTelemetrySubscription(Socket socket, byte[] ranges, BiConsumer<Long, byte[]> sink) {
+        if (ranges == null || sink == null) {
+            if (socket == tunnelSocket) {
+                stopTelemetrySubscription();
+            }
+            return;
+        }
+        BinaryProtocol ecu = tunnelEcu;
+        if (socket == null || socket != tunnelSocket || socket.isClosed() || !operatorAttached || closed
+                || ecu == null || owner.getBinaryProtocol() != ecu || ecu.isClosed()) {
+            return;
+        }
+        stopTelemetrySubscription();
+        AutoCloseable subscription = ecu.subscribeRemoteOutputs(ranges.clone(), sink);
+        if (subscription == null || socket != tunnelSocket || !operatorAttached || closed
+                || owner.getBinaryProtocol() != ecu || ecu.isClosed()) {
+            closeSubscription(subscription);
+            return;
+        }
+        telemetrySubscription = subscription;
+        long generation = ++telemetryGeneration;
+        telemetryTimer = TELEMETRY_TIMER.scheduleAtFixedRate(
+            () -> queueTelemetryPoll(socket, ecu, generation),
+            TELEMETRY_PERIOD_MS, TELEMETRY_PERIOD_MS, TimeUnit.MILLISECONDS);
+    }
+
+    private void queueTelemetryPoll(Socket socket, BinaryProtocol ecu, long generation) {
+        synchronized (this) {
+            if (generation != telemetryGeneration || telemetrySubscription == null) {
+                return;
+            }
+            if (owner.getBinaryProtocol() != ecu || ecu.isClosed() || socket != tunnelSocket
+                    || socket.isClosed() || !operatorAttached || closed) {
+                stopTelemetrySubscription();
+                return;
+            }
+            if (telemetryPollOutstanding || !owner.COMMUNICATION_QUEUE.isEmpty()
+                    || ((ThreadPoolExecutor) owner.COMMUNICATION_EXECUTOR).getActiveCount() != 0) {
+                return;
+            }
+            telemetryPollOutstanding = true;
+        }
+        try {
+            owner.COMMUNICATION_EXECUTOR.execute(() -> {
+                try {
+                    synchronized (LocalReadOnlyEcuServer.this) {
+                        if (generation != telemetryGeneration || telemetrySubscription == null
+                                || owner.getBinaryProtocol() != ecu || ecu.isClosed()
+                                || socket != tunnelSocket || socket.isClosed() || !operatorAttached || closed) {
+                            return;
+                        }
+                    }
+                    ecu.pollRemoteStreamIfDue();
+                } finally {
+                    synchronized (LocalReadOnlyEcuServer.this) {
+                        telemetryPollOutstanding = false;
+                    }
+                }
+            });
+        } catch (RuntimeException rejected) {
+            synchronized (this) {
+                telemetryPollOutstanding = false;
+            }
+        }
+    }
+
+    private synchronized void stopTelemetrySubscription() {
+        ++telemetryGeneration;
+        if (telemetryTimer != null) {
+            telemetryTimer.cancel(false);
+            telemetryTimer = null;
+        }
+        AutoCloseable subscription = telemetrySubscription;
+        telemetrySubscription = null;
+        closeSubscription(subscription);
+    }
+
+    private static void closeSubscription(AutoCloseable subscription) {
+        if (subscription != null) {
+            try {
+                subscription.close();
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    public enum TuneVerificationFailure {
+        CONNECTION_CHANGED, ECU_BUSY, NO_CRC_REPLY, OWNER_TUNE_MISMATCH, OPERATOR_TUNE_MISMATCH
+    }
+
+    public static final class TuneVerification {
+        public final String requestId;
+        public final TuneVerificationFailure failure;
+
+        private TuneVerification(String requestId, TuneVerificationFailure failure) {
+            this.requestId = requestId;
+            this.failure = failure;
+        }
+
+        private static TuneVerification failed(TuneVerificationFailure failure) {
+            return new TuneVerification(null, failure);
         }
     }
 
@@ -194,15 +339,22 @@ public final class LocalReadOnlyEcuServer implements Closeable {
 
     public String prepareTuning(Socket socket, BinaryProtocol ecu, long durationMs, TuningListener status)
             throws InterruptedException {
+        return verifyTuneForGrant(socket, ecu, durationMs, status).requestId;
+    }
+
+    public TuneVerification verifyTuneForGrant(Socket socket, BinaryProtocol ecu, long durationMs, TuningListener status)
+            throws InterruptedException {
         Grant pending;
+        Integer tunerCrc;
         synchronized (this) {
             if (socket == null || socket != tunnelSocket || !operatorAttached || operatorRamCrc == null
                     || grant != null || ecu == null || owner.getBinaryProtocol() != ecu || ecu.isClosed()
                     || durationMs < 1 || durationMs > MAX_GRANT_MS) {
-                return null;
+                return TuneVerification.failed(TuneVerificationFailure.CONNECTION_CHANGED);
             }
             pending = new Grant(ecu, status, durationMs);
             grant = pending;
+            tunerCrc = operatorRamCrc;
         }
         boolean ready = false;
         try {
@@ -211,20 +363,29 @@ public final class LocalReadOnlyEcuServer implements Closeable {
             synchronized (this) {
                 if (grant != pending) {
                     lease.revoke();
-                    return null;
+                    return TuneVerification.failed(TuneVerificationFailure.CONNECTION_CHANGED);
                 }
                 pending.lease = lease;
             }
-            Future<Integer> verified = owner.COMMUNICATION_EXECUTOR.submit(() -> {
-                ConfigurationImage image = pending.ecu.getControllerConfiguration();
-                return owner.getBinaryProtocol() == pending.ecu && image != null && pending.ecu.matchesEcuRam(image)
-                    ? IoHelper.getCrc32(image.getContent()) : null;
-            });
-            Integer crc = verified.get(Timeouts.COMMAND_TIMEOUT_SEC, TimeUnit.SECONDS);
-            synchronized (this) {
-                ready = crc != null && crc.equals(operatorRamCrc) && grant == pending && owner.getBinaryProtocol() == ecu
-                    && !ecu.isClosed() && pending.requestedDeadline - System.nanoTime() > 0;
-                if (ready) {
+            for (int attempt = 1; attempt <= 3; attempt++) {
+                Future<TuneVerificationFailure> check = owner.COMMUNICATION_EXECUTOR.submit(() ->
+                    checkTuneForGrant(pending, socket, tunerCrc));
+                TuneVerificationFailure failure = check.get(
+                    Timeouts.COMMAND_TIMEOUT_SEC * 1000L + Timeouts.BINARY_IO_TIMEOUT, TimeUnit.MILLISECONDS);
+                synchronized (this) {
+                    if (!isCurrentGrant(pending, socket)) {
+                        return TuneVerification.failed(TuneVerificationFailure.CONNECTION_CHANGED);
+                    }
+                    if (failure == TuneVerificationFailure.NO_CRC_REPLY && attempt < 3) {
+                        continue;
+                    }
+                    if (failure != null) {
+                        return TuneVerification.failed(failure);
+                    }
+                    if (!tunerCrc.equals(operatorRamCrc)) {
+                        return TuneVerification.failed(TuneVerificationFailure.OPERATOR_TUNE_MISMATCH);
+                    }
+                    ready = true;
                     CompletableFuture.delayedExecutor(5, TimeUnit.SECONDS).execute(() -> {
                         synchronized (this) {
                             if (grant == pending && pending.deadline == 0) {
@@ -232,11 +393,12 @@ public final class LocalReadOnlyEcuServer implements Closeable {
                             }
                         }
                     });
+                    return new TuneVerification(pending.requestId, null);
                 }
-                return ready ? pending.requestId : null;
             }
+            return TuneVerification.failed(TuneVerificationFailure.NO_CRC_REPLY);
         } catch (ExecutionException | TimeoutException | IllegalStateException e) {
-            return null;
+            return TuneVerification.failed(TuneVerificationFailure.ECU_BUSY);
         } finally {
             if (!ready) {
                 synchronized (this) {
@@ -246,6 +408,32 @@ public final class LocalReadOnlyEcuServer implements Closeable {
                 }
             }
         }
+    }
+
+    private TuneVerificationFailure checkTuneForGrant(Grant pending, Socket socket, int tunerCrc) {
+        synchronized (this) {
+            if (!isCurrentGrant(pending, socket)) {
+                return TuneVerificationFailure.CONNECTION_CHANGED;
+            }
+        }
+        ConfigurationImage image = pending.ecu.getControllerConfiguration();
+        if (image == null || image.getSize() > 0xffff) {
+            return TuneVerificationFailure.OWNER_TUNE_MISMATCH;
+        }
+        Integer ecuCrc = pending.ecu.getValidatedCrcFromController(image.getSize());
+        if (ecuCrc == null) {
+            return TuneVerificationFailure.NO_CRC_REPLY;
+        }
+        if (ecuCrc != IoHelper.getCrc32(image.getContent())) {
+            return TuneVerificationFailure.OWNER_TUNE_MISMATCH;
+        }
+        return ecuCrc == tunerCrc ? null : TuneVerificationFailure.OPERATOR_TUNE_MISMATCH;
+    }
+
+    private boolean isCurrentGrant(Grant pending, Socket socket) {
+        return socket == tunnelSocket && !socket.isClosed() && operatorAttached && grant == pending
+            && owner.getBinaryProtocol() == pending.ecu && !pending.ecu.isClosed()
+            && pending.requestedDeadline - System.nanoTime() > 0;
     }
 
     synchronized void updateTuningLease(Socket socket, String requestId, Instant expiresAt) {
@@ -423,16 +611,23 @@ public final class LocalReadOnlyEcuServer implements Closeable {
             }
             byte[] request = BinaryProtocolServer.getPacketContent(peer.getDataBuffer(), size);
             char opcode = (char) (request[0] & 0xff);
+            boolean includeText = opcode == RemoteSupportOutputBatch.TEXT_COMMAND;
+            boolean outputBatch = ownerTunnel != null && (opcode == RemoteSupportOutputBatch.COMMAND || includeText);
             boolean readOnly = BinaryProtocol.isReadOnlyOpcode(opcode);
-            Grant current = readOnly ? null : grantFor(ownerTunnel, ecu);
-            if (!readOnly && (current == null
+            Grant current = readOnly || outputBatch ? null : grantFor(ownerTunnel, ecu);
+            if (!readOnly && !outputBatch && (current == null
                     || (opcode != Integration.TS_CHUNK_WRITE_COMMAND && opcode != Integration.TS_BURN_COMMAND))) {
                 return;
             }
             byte[] arguments = Arrays.copyOfRange(request, 1, request.length);
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(Timeouts.COMMAND_TIMEOUT_SEC);
             Future<byte[]> response = owner.COMMUNICATION_EXECUTOR.submit(() -> {
                 if (owner.getBinaryProtocol() != ecu || ecu.isClosed()) {
                     return null;
+                }
+                if (outputBatch) {
+                    return ecu.readRemoteOutputBatch(arguments, includeText,
+                        () -> !accepted.isClosed() && deadline - System.nanoTime() > 0);
                 }
                 if (readOnly) {
                     byte[] reply = ecu.executeCommand(opcode, arguments, "local support read");
@@ -443,7 +638,9 @@ public final class LocalReadOnlyEcuServer implements Closeable {
                 }
                 return executeTuneCommand(ownerTunnel, current, opcode, arguments);
             });
-            byte[] reply = response.get(Timeouts.COMMAND_TIMEOUT_SEC, TimeUnit.SECONDS);
+            byte[] reply = outputBatch
+                ? response.get(RemoteSupportOutputBatch.OWNER_REPLY_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                : response.get(Timeouts.COMMAND_TIMEOUT_SEC, TimeUnit.SECONDS);
             if (reply == null) {
                 return;
             }
@@ -513,6 +710,7 @@ public final class LocalReadOnlyEcuServer implements Closeable {
     @Override
     public synchronized void close() {
         closed = true;
+        stopTelemetrySubscription();
         stopTuning();
         closeSocket(tunnelSocket);
         closeSocket(tunnelPeer);

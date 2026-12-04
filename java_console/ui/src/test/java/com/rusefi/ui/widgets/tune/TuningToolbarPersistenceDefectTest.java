@@ -13,9 +13,12 @@ import com.rusefi.binaryprotocol.IncomingDataBuffer;
 import com.rusefi.config.generated.Integration;
 import com.rusefi.config.FieldType;
 import com.rusefi.io.LinkManager;
+import com.rusefi.io.ConnectionStatusLogic;
+import com.rusefi.io.ConnectionStatusValue;
 import com.rusefi.io.UpdateOperationCallbacks;
 import com.rusefi.io.serial.AbstractIoStream;
 import com.rusefi.ui.UIContext;
+import com.rusefi.ui.TuningPane;
 import org.junit.jupiter.api.Test;
 
 import javax.swing.*;
@@ -51,10 +54,54 @@ class TuningToolbarPersistenceDefectTest {
                 assertFalse(fixture.toolbar.isUploadTimerRunningForUnitTest());
                 assertEquals(0, fixture.protocol.writeCount);
                 assertNotNull(fixture.toolbar.remoteTuningBlockReason(fixture.session.get()));
-                assertFalse(fixture.toolbar.isRemoteTuneAdoptionReady(false));
-                assertTrue(fixture.toolbar.isRemoteTuneAdoptionReady(true));
+                assertFalse(fixture.toolbar.isRemoteTuneAdoptionReady(false, null));
+                assertFalse(fixture.toolbar.isRemoteTuneAdoptionReady(false, fixture.toolbar.getBaselineImage()),
+                    "do not overwrite edits outside the mirror");
+                assertTrue(fixture.toolbar.isRemoteTuneAdoptionReady(false, remote),
+                    "a subsequent remote update can replace the previous mirror even before burn");
+                assertTrue(fixture.toolbar.isRemoteTuneAdoptionReady(true, null));
             }
         });
+    }
+
+    @Test
+    void remoteSnapshotsUpdateTheVisibleTuningFieldWithoutWritingBack() throws Exception {
+        runOnEdt(() -> {
+            try (Fixture fixture = new Fixture(realIni(), Runnable::run)) {
+                ConnectionStatusLogic connection = ConnectionStatusLogic.INSTANCE;
+                ConnectionStatusValue previous = connection.getValue();
+                connection.setValue(ConnectionStatusValue.CONNECTED);
+                TuningPane pane = new TuningPane(fixture.context);
+                try {
+                    pane.navigateToField("fuelDialog", "fuel");
+                    assertTrue(hasFieldValue(pane.getContent(), "2"));
+
+                    ConfigurationImage first = ConfigurationImageTestHelper.newLittleEndian(fixture.b);
+                    assertTrue(pane.adoptRemoteTune(fixture.protocol, first, null, false, null));
+                    assertTrue(hasFieldValue(pane.getContent(), "42"));
+
+                    byte[] bytes = fixture.b.clone();
+                    bytes[1] = 43;
+                    ConfigurationImage second = ConfigurationImageTestHelper.newLittleEndian(bytes);
+                    assertTrue(pane.adoptRemoteTune(fixture.protocol, second, null, false, first));
+                    assertTrue(hasFieldValue(pane.getContent(), "43"));
+                    assertArrayEquals(bytes, fixture.context.getCurrentConfigurationImage().getContent());
+                    assertEquals(0, fixture.protocol.writeCount);
+                    assertEquals(0, fixture.protocol.burnCount);
+                } finally {
+                    pane.destroy();
+                    connection.setValue(previous);
+                }
+            }
+        });
+    }
+
+    private static boolean hasFieldValue(Component component, String value) {
+        if (component instanceof JTextField && value.equals(((JTextField) component).getText())) {
+            return true;
+        }
+        return component instanceof Container && java.util.Arrays.stream(((Container) component).getComponents())
+            .anyMatch(child -> hasFieldValue(child, value));
     }
 
     @Test
@@ -475,8 +522,14 @@ class TuningToolbarPersistenceDefectTest {
             java.util.concurrent.CountDownLatch saved = new java.util.concurrent.CountDownLatch(1);
             runOnEdt(() -> {
                 Fixture current = fixture[0];
+                // Settle the undo debounce without waiting on the Swing timer.
+                current.toolbar.flushBeforeNavigate();
                 assertFalse(current.toolbar.hasUnsavedChanges(current.session.get()));
                 assertTrue(current.toolbar.hasUnsavedFileChanges(current.session.get()));
+                assertNull(current.toolbar.remoteTuningBlockReason(current.session.get()),
+                    "sharing a burned tune does not require saving an MSQ");
+                assertTrue(current.toolbar.isRemoteTuneAdoptionReady(false, null),
+                    "handing the tune back must also work without a saved MSQ");
                 current.toolbar.saveTuneToPathAndThen(current.calibration, dir.resolve("saved.msq").toString(), saved::countDown);
             });
             assertTrue(saved.await(10, java.util.concurrent.TimeUnit.SECONDS));
@@ -493,7 +546,9 @@ class TuningToolbarPersistenceDefectTest {
         String text = "[Constants]\n"
             + "signature = \"" + RESTORE_SIGNATURE + "\"\n"
             + "blockingFactor = 64\nnPages = 1\npageSize = 8\npageReadCommand = \"r\"\nochBlockSize = 0\npage = 1\n"
-            + "fuel = scalar, U08, 1, \"ms\", 1, 0, 0, 255, 0\n";
+            + "fuel = scalar, U08, 1, \"ms\", 1, 0, 0, 255, 0\n"
+            + "[UserDefined]\ndialog = fuelDialog, \"Fuel settings\"\nfield = \"Fuel\", fuel\n"
+            + "[Menu]\nmenuDialog = main\nmenu = \"Setup\"\nsubMenu = fuelDialog, \"Fuel settings\"\n";
         try {
             com.opensr5.ini.RawIniFile raw = com.rusefi.ini.reader.IniFileReaderUtil.read(
                 new java.io.ByteArrayInputStream(text.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
@@ -807,6 +862,35 @@ class TuningToolbarPersistenceDefectTest {
         try {
             protocol.writeInBlocks(new byte[]{9, 8}, 0, 0, 2, 0);
             assertNull(protocol.getControllerConfiguration());
+        } finally {
+            context.getLinkManager().close();
+            protocol.stream.close();
+        }
+    }
+
+    @Test
+    void uploadsWithoutLoadedMainImageFailBeforeWritingOrBurning() throws Exception {
+        UIContext context = new UIContext();
+        context.getLinkManager().setNotifyGlobalStatusOnClose(false);
+        FakeProtocol protocol = new FakeProtocol(context.getLinkManager(), null);
+        IniFileModel ini = IniFileModelMocks.withGauges();
+        when(ini.getBlockingFactor()).thenReturn(64);
+        protocol.setIniFileForUnitTest(ini);
+        try {
+            ConfigurationImage newVersion = ConfigurationImageTestHelper.newLittleEndian(new byte[]{9, 8, 7, 6, 5, 4, 3, 2});
+
+            String expectedMessage = "ECU configuration is not loaded. Wait for loading to finish or reconnect before applying changes.";
+            IllegalStateException withoutBurn = assertThrows(IllegalStateException.class,
+                () -> protocol.uploadChangesWithoutBurn(newVersion));
+            assertEquals(expectedMessage, withoutBurn.getMessage());
+            IllegalStateException withBurn = assertThrows(IllegalStateException.class,
+                () -> protocol.uploadChanges(newVersion));
+            assertEquals(expectedMessage, withBurn.getMessage());
+
+            assertNull(protocol.getControllerConfiguration());
+            assertNull(protocol.getCachedImage());
+            assertEquals(0, protocol.writeCount);
+            assertEquals(0, protocol.burnCount);
         } finally {
             context.getLinkManager().close();
             protocol.stream.close();
