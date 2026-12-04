@@ -54,6 +54,26 @@ class LocalSupportRelaySessionTest {
     }
 
     @Test
+    void reportsRateLimitWithoutRetryingSessionCreation() throws Exception {
+        HttpServer backend = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        java.util.concurrent.atomic.AtomicInteger requests = new java.util.concurrent.atomic.AtomicInteger();
+        backend.createContext("/sessions", exchange -> {
+            requests.incrementAndGet();
+            exchange.sendResponseHeaders(429, -1);
+            exchange.close();
+        });
+        backend.start();
+        try {
+            URI origin = URI.create("http://localhost:" + backend.getAddress().getPort());
+            assertThrows(LocalSupportRelaySession.RateLimitedException.class,
+                () -> LocalSupportRelaySession.create(origin));
+            assertEquals(1, requests.get());
+        } finally {
+            backend.stop(0);
+        }
+    }
+
+    @Test
     void refusesPlainHttpToNonLocalHost() {
         assertThrows(java.io.IOException.class, () ->
             LocalSupportRelaySession.create(URI.create("http://example.com")));

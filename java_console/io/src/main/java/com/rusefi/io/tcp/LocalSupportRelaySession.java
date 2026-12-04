@@ -67,8 +67,12 @@ public final class LocalSupportRelaySession {
             try (OutputStream output = connection.getOutputStream()) {
                 output.write(body);
             }
-            if (connection.getResponseCode() != 201) {
-                throw new IOException("Support session creation failed (HTTP " + connection.getResponseCode() + ")");
+            int responseCode = connection.getResponseCode();
+            if (responseCode == 429) {
+                throw new RateLimitedException();
+            }
+            if (responseCode != 201) {
+                throw new IOException("Support session creation failed (HTTP " + responseCode + ")");
             }
             try (InputStream input = connection.getInputStream()) {
                 byte[] response = new byte[MAX_RESPONSE_BYTES + 1];
@@ -97,6 +101,12 @@ public final class LocalSupportRelaySession {
             }
         } finally {
             connection.disconnect();
+        }
+    }
+
+    public static final class RateLimitedException extends IOException {
+        private RateLimitedException() {
+            super("The support relay is limiting new sessions. Wait before trying again (HTTP 429).");
         }
     }
 

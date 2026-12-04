@@ -29,6 +29,8 @@ public final class RemoteSupportOperatorSession implements Closeable {
     private static final String WAITING_FOR_OWNER = "Waiting for the ECU owner to connect…";
     private static final String CHECKING_TUNE = "Connected. Checking tuning access…";
     private static final String READ_ONLY = "Connected to the ECU. View only.";
+    private static final String ATTACH_FAILED =
+        "Couldn’t join remote support. Check your internet connection and the code and password. If the session ended, ask for a new code.";
 
     private static final class TuneGrant {
         final Instant expiry;
@@ -162,7 +164,7 @@ public final class RemoteSupportOperatorSession implements Closeable {
             }
         } catch (IOException | RuntimeException e) {
             if (!closed.get()) {
-                end("Couldn’t connect. Check the support code, password, and relay connection.");
+                end(ATTACH_FAILED);
             }
         } finally {
             Arrays.fill(password, '\0');
@@ -180,14 +182,19 @@ public final class RemoteSupportOperatorSession implements Closeable {
             if (firmwareReviewApproved) {
                 end(firmwareDisconnectStatus());
             } else if (code == 4001) {
-                end("Remote support session expired.");
+                end("Remote support session expired. Ask the ECU owner for a new code and password.");
             } else if (code == 4000) {
                 end("The ECU owner ended the session.");
             } else if (ownerConnected) {
-                end("Lost the connection to the remote ECU.");
+                end("Lost the support connection. Check both internet connections, then ask the ECU owner to share again.");
             } else {
-                end("Couldn’t connect. Check the support code, password, and relay connection.");
+                end(ATTACH_FAILED);
             }
+            return;
+        }
+        if (LocalSupportRelayTunnel.TUNING_UNAVAILABLE.equals(message) && ownerConnected) {
+            tuneGrant = null;
+            status.accept("View only. The owner’s Console couldn’t enable editing. Check its Remote Support message.");
             return;
         }
         if (firmwareReviewRequested.get() && LocalSupportRelayTunnel.FIRMWARE_REVIEW_APPROVED.equals(message)) {
@@ -242,7 +249,8 @@ public final class RemoteSupportOperatorSession implements Closeable {
                 } else if (ownerConnected) {
                     ownerConnected = false;
                     tuneGrant = null;
-                    end(firmwareReviewApproved ? firmwareDisconnectStatus() : "The ECU owner disconnected.");
+                    end(firmwareReviewApproved ? firmwareDisconnectStatus()
+                        : "The ECU owner’s Console disconnected. Ask the owner to check its connection and share again.");
                 } else {
                     status.accept(WAITING_FOR_OWNER);
                 }

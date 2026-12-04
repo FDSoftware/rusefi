@@ -827,7 +827,7 @@ public class BinaryProtocol {
     }
 
     @Nullable
-    Integer getValidatedCrcFromController(int configSize) {
+    public Integer getValidatedCrcFromController(int configSize) {
         byte[] packet = createRequestCrcPayload(configSize);
         byte[] response = executeCommand(Integration.TS_CRC_CHECK_COMMAND, packet, "get CRC32");
 

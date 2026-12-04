@@ -23,6 +23,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
@@ -87,8 +88,42 @@ class LocalSupportTuningTest {
             ownerTune.getContent()[4] = 7;
             fixture.owner.submit(() -> fixture.protocol.uploadChanges(ownerTune)).get(2, TimeUnit.SECONDS);
 
-            assertNull(fixture.server.prepareTuning(fixture.protocol, 60_000, listener(new CountDownLatch(0))));
+            LocalReadOnlyEcuServer.TuneVerification result = fixture.server.verifyTuneForGrant(
+                socket, fixture.protocol, 60_000, listener(new CountDownLatch(0)));
+            assertNull(result.requestId);
+            assertEquals(LocalReadOnlyEcuServer.TuneVerificationFailure.OPERATOR_TUNE_MISMATCH, result.failure);
             assertEquals(7, fixture.ecu.getBurnedPage(EcuSimulator.PAGE_SETTINGS)[4]);
+        }
+    }
+
+    @Test
+    void tuneVerificationRetriesAnUnavailableCrcRead() throws Exception {
+        try (Fixture fixture = new Fixture();
+             Socket socket = fixture.server.openOwnerTunnelSocket();
+             TcpIoStream peer = new TcpIoStream("tuning operator", socket)) {
+            fixture.server.operatorAttached(socket, true);
+            fixture.readTuneCrc(peer);
+            fixture.unavailableCrcReads.set(1);
+            assertNotNull(fixture.server.prepareTuning(socket, fixture.protocol, 60_000, listener(new CountDownLatch(0))));
+            assertEquals(0, fixture.unavailableCrcReads.get());
+        }
+    }
+
+    @Test
+    void failedVerificationIsBoundedAndKeepsReadsAvailable() throws Exception {
+        try (Fixture fixture = new Fixture();
+             Socket socket = fixture.server.openOwnerTunnelSocket();
+             TcpIoStream peer = new TcpIoStream("tuning operator", socket)) {
+            fixture.server.operatorAttached(socket, true);
+            fixture.readTuneCrc(peer);
+            fixture.unavailableCrcReads.set(4);
+            LocalReadOnlyEcuServer.TuneVerification result = fixture.server.verifyTuneForGrant(
+                socket, fixture.protocol, 60_000, listener(new CountDownLatch(0)));
+            assertNull(result.requestId);
+            assertEquals(LocalReadOnlyEcuServer.TuneVerificationFailure.NO_CRC_REPLY, result.failure);
+            assertEquals(1, fixture.unavailableCrcReads.get());
+            assertEquals(Integration.TS_RESPONSE_OK, exchange(peer, new byte[]{Integration.TS_HELLO_COMMAND})[0]);
+            assertEquals(0, fixture.ecu.getBurnCount());
         }
     }
 
@@ -317,12 +352,17 @@ class LocalSupportTuningTest {
         final LinkManager owner = new LinkManager().setNeedPullData(false);
         final AtomicBoolean badCrc = new AtomicBoolean();
         final AtomicBoolean badBurnReply = new AtomicBoolean();
+        final AtomicInteger unavailableCrcReads = new AtomicInteger();
         final EcuSimulator ecu = new EcuSimulator(new byte[100], new byte[0]) {
             @Override
             public synchronized Response handleCrcCommand(byte[] packet) {
                 Response response = super.handleCrcCommand(packet);
-                if (badCrc.get() && packet[0] == Integration.TS_CRC_CHECK_COMMAND && response.getBytes().length == 5) {
-                    response.getBytes()[4] ^= 1;
+                if (packet[0] == Integration.TS_CRC_CHECK_COMMAND && response.getBytes().length == 5) {
+                    if (unavailableCrcReads.getAndUpdate(remaining -> Math.max(0, remaining - 1)) > 0) {
+                        response.getBytes()[0] = (byte) Integration.TS_RESPONSE_UNDERRUN;
+                    } else if (badCrc.get()) {
+                        response.getBytes()[4] ^= 1;
+                    }
                 } else if (badBurnReply.get() && packet[0] == Integration.TS_BURN_COMMAND) {
                     response.getBytes()[0] = Integration.TS_RESPONSE_OK;
                 }

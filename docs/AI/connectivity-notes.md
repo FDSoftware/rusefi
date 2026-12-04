@@ -148,6 +148,9 @@ access. Pending local ECU edits must be burned or discarded before sharing.
 The owner does not need to save a separate `.msq` file. The pairing card stays
 open while the operator's main-page CRC check triggers automatic verification of
 the owner workspace and ECU RAM; only then does the owner request a grant. The
+owner retries unavailable CRC replies up to three total reads. A confirmed
+mismatch never grants write access; the Consoles keep the session view-only
+and the owner banner identifies which tune failed verification. The
 grant matches the owner tunnel, ECU connection, and request ID echoed by the
 relay. The owner banner replaces the card and offers **End Session**. The
 relay caps the session at five hours

@@ -61,7 +61,7 @@ import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
 class LocalSupportPairingDialogTest {
-    private enum SessionEnd { CANCEL_PAIRING, OWNER, TUNER, USB_LOST, USB_LOST_WITH_PENDING_EDITS, FIRMWARE_UPDATE,
+    private enum SessionEnd { CANCEL_PAIRING, OWNER, TUNER, VERIFICATION_MISMATCH, USB_LOST, USB_LOST_WITH_PENDING_EDITS, FIRMWARE_UPDATE,
         FIRMWARE_HANDOFF_FAILED, FIRMWARE_STATUS_LOST }
     @Test
     void operatorAdapterReportsGrantRevokeAndOwnerLoss() throws Exception {
@@ -126,6 +126,11 @@ class LocalSupportPairingDialogTest {
     @Test
     void tunerDisconnectHandsBackEditingWithoutAnError() throws Exception, IniNotFoundException {
         verifyTuneHandoff(SessionEnd.TUNER);
+    }
+
+    @Test
+    void mismatchedTuneShowsTheReasonOnTheOwnerAndLeavesTheTunerViewOnly() throws Exception, IniNotFoundException {
+        verifyTuneHandoff(SessionEnd.VERIFICATION_MISMATCH);
     }
 
     @Test
@@ -238,7 +243,11 @@ class LocalSupportPairingDialogTest {
              LocalReadOnlyEcuServer server = new LocalReadOnlyEcuServer(link, 0)) {
             BinaryProtocol protocol = new BinaryProtocol(link, simulatedEcu);
             protocol.setIniFileForUnitTest(MockIniFileProvider.create().provide("test"));
-            protocol.setConfigurationImage(new ConfigurationImage(new byte[pageSize], ByteOrder.LITTLE_ENDIAN));
+            byte[] ownerImage = new byte[pageSize];
+            if (sessionEnd == SessionEnd.VERIFICATION_MISMATCH) {
+                ownerImage[4] = 14;
+            }
+            protocol.setConfigurationImage(new ConfigurationImage(ownerImage, ByteOrder.LITTLE_ENDIAN));
             link.setBinaryProtocolForTests(protocol);
             ConsoleUI console = mock(ConsoleUI.class);
             AtomicReference<String> blockTuning = new AtomicReference<>();
@@ -330,6 +339,7 @@ class LocalSupportPairingDialogTest {
                     return;
                 }
                 CountDownLatch operatorTuning = new CountDownLatch(1);
+                CountDownLatch operatorViewOnly = new CountDownLatch(1);
                 CountDownLatch restoredTuning = new CountDownLatch(1);
                 CountDownLatch ecuResumed = new CountDownLatch(1);
                 CountDownLatch operatorDisconnected = new CountDownLatch(1);
@@ -342,8 +352,10 @@ class LocalSupportPairingDialogTest {
                                  if (ecuResumed.getCount() == 0) {
                                      restoredTuning.countDown();
                                  }
-                             } else if (message.startsWith("Reconnecting to the ECU.")) {
-                                 ecuResumed.countDown();
+                              } else if (message.startsWith("Reconnecting to the ECU.")) {
+                                  ecuResumed.countDown();
+                              } else if (message.startsWith("View only. The owner’s Console couldn’t enable editing")) {
+                                  operatorViewOnly.countDown();
                              }
                          }, reason -> {
                              disconnectReason.set(reason);
@@ -361,6 +373,20 @@ class LocalSupportPairingDialogTest {
                     stream.sendPacket(crcRequest);
                     assertEquals(5, stream.readPacket().getPacket().length);
                     assertTrue(connected.await(5, TimeUnit.SECONDS), "pairing did not become a dated banner");
+                    if (sessionEnd == SessionEnd.VERIFICATION_MISMATCH) {
+                        assertTrue(operatorViewOnly.await(5, TimeUnit.SECONDS));
+                        assertFalse(operator.isTuningAllowed());
+                        assertTrue(link.canEditRemoteTune(), "failed verification releases the local lock");
+                        assertEquals(1, operatorDisconnected.getCount());
+                        stream.sendPacket(new byte[]{Integration.TS_HELLO_COMMAND});
+                        assertEquals(Integration.TS_RESPONSE_OK, stream.readPacket().getPacket()[0]);
+                        SwingUtilities.invokeAndWait(() -> {
+                            assertTrue(labelContains(banner.get(), "The owner’s tune differs from ECU RAM"));
+                            button(banner.get(), "End Session").doClick();
+                        });
+                        assertTrue(operatorDisconnected.await(5, TimeUnit.SECONDS));
+                        return;
+                    }
                     assertTrue(operatorTuning.await(5, TimeUnit.SECONDS));
                     assertFalse(link.canEditRemoteTune());
                     stream.sendPacket(new byte[]{Integration.TS_CHUNK_WRITE_COMMAND, 0, 0, 4, 0, 1, 0, 42});

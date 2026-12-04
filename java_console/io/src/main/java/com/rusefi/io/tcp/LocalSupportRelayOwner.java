@@ -158,6 +158,12 @@ public final class LocalSupportRelayOwner implements Closeable {
         return !closed && tunnel.revokeLease();
     }
 
+    public synchronized void notifyTuningUnavailable(Socket socket) {
+        if (ownsEcuSocket(socket)) {
+            tunnel.notifyTuningUnavailable();
+        }
+    }
+
     public synchronized boolean answerFirmwareReview(Socket socket, boolean approved) {
         return !closed && tunnel.usesLocalSocket(socket) && tunnel.answerFirmwareReview(approved);
     }

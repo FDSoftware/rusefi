@@ -309,6 +309,24 @@ public final class LocalReadOnlyEcuServer implements Closeable {
         }
     }
 
+    public enum TuneVerificationFailure {
+        CONNECTION_CHANGED, ECU_BUSY, NO_CRC_REPLY, OWNER_TUNE_MISMATCH, OPERATOR_TUNE_MISMATCH
+    }
+
+    public static final class TuneVerification {
+        public final String requestId;
+        public final TuneVerificationFailure failure;
+
+        private TuneVerification(String requestId, TuneVerificationFailure failure) {
+            this.requestId = requestId;
+            this.failure = failure;
+        }
+
+        private static TuneVerification failed(TuneVerificationFailure failure) {
+            return new TuneVerification(null, failure);
+        }
+    }
+
     /** Reserve local write access before asking the relay to announce a grant. Runs off the EDT. */
     public String prepareTuning(BinaryProtocol ecu, long durationMs, TuningListener status)
             throws InterruptedException {
@@ -321,15 +339,22 @@ public final class LocalReadOnlyEcuServer implements Closeable {
 
     public String prepareTuning(Socket socket, BinaryProtocol ecu, long durationMs, TuningListener status)
             throws InterruptedException {
+        return verifyTuneForGrant(socket, ecu, durationMs, status).requestId;
+    }
+
+    public TuneVerification verifyTuneForGrant(Socket socket, BinaryProtocol ecu, long durationMs, TuningListener status)
+            throws InterruptedException {
         Grant pending;
+        Integer tunerCrc;
         synchronized (this) {
             if (socket == null || socket != tunnelSocket || !operatorAttached || operatorRamCrc == null
                     || grant != null || ecu == null || owner.getBinaryProtocol() != ecu || ecu.isClosed()
                     || durationMs < 1 || durationMs > MAX_GRANT_MS) {
-                return null;
+                return TuneVerification.failed(TuneVerificationFailure.CONNECTION_CHANGED);
             }
             pending = new Grant(ecu, status, durationMs);
             grant = pending;
+            tunerCrc = operatorRamCrc;
         }
         boolean ready = false;
         try {
@@ -338,20 +363,29 @@ public final class LocalReadOnlyEcuServer implements Closeable {
             synchronized (this) {
                 if (grant != pending) {
                     lease.revoke();
-                    return null;
+                    return TuneVerification.failed(TuneVerificationFailure.CONNECTION_CHANGED);
                 }
                 pending.lease = lease;
             }
-            Future<Integer> verified = owner.COMMUNICATION_EXECUTOR.submit(() -> {
-                ConfigurationImage image = pending.ecu.getControllerConfiguration();
-                return owner.getBinaryProtocol() == pending.ecu && image != null && pending.ecu.matchesEcuRam(image)
-                    ? IoHelper.getCrc32(image.getContent()) : null;
-            });
-            Integer crc = verified.get(Timeouts.COMMAND_TIMEOUT_SEC, TimeUnit.SECONDS);
-            synchronized (this) {
-                ready = crc != null && crc.equals(operatorRamCrc) && grant == pending && owner.getBinaryProtocol() == ecu
-                    && !ecu.isClosed() && pending.requestedDeadline - System.nanoTime() > 0;
-                if (ready) {
+            for (int attempt = 1; attempt <= 3; attempt++) {
+                Future<TuneVerificationFailure> check = owner.COMMUNICATION_EXECUTOR.submit(() ->
+                    checkTuneForGrant(pending, socket, tunerCrc));
+                TuneVerificationFailure failure = check.get(
+                    Timeouts.COMMAND_TIMEOUT_SEC * 1000L + Timeouts.BINARY_IO_TIMEOUT, TimeUnit.MILLISECONDS);
+                synchronized (this) {
+                    if (!isCurrentGrant(pending, socket)) {
+                        return TuneVerification.failed(TuneVerificationFailure.CONNECTION_CHANGED);
+                    }
+                    if (failure == TuneVerificationFailure.NO_CRC_REPLY && attempt < 3) {
+                        continue;
+                    }
+                    if (failure != null) {
+                        return TuneVerification.failed(failure);
+                    }
+                    if (!tunerCrc.equals(operatorRamCrc)) {
+                        return TuneVerification.failed(TuneVerificationFailure.OPERATOR_TUNE_MISMATCH);
+                    }
+                    ready = true;
                     CompletableFuture.delayedExecutor(5, TimeUnit.SECONDS).execute(() -> {
                         synchronized (this) {
                             if (grant == pending && pending.deadline == 0) {
@@ -359,11 +393,12 @@ public final class LocalReadOnlyEcuServer implements Closeable {
                             }
                         }
                     });
+                    return new TuneVerification(pending.requestId, null);
                 }
-                return ready ? pending.requestId : null;
             }
+            return TuneVerification.failed(TuneVerificationFailure.NO_CRC_REPLY);
         } catch (ExecutionException | TimeoutException | IllegalStateException e) {
-            return null;
+            return TuneVerification.failed(TuneVerificationFailure.ECU_BUSY);
         } finally {
             if (!ready) {
                 synchronized (this) {
@@ -373,6 +408,32 @@ public final class LocalReadOnlyEcuServer implements Closeable {
                 }
             }
         }
+    }
+
+    private TuneVerificationFailure checkTuneForGrant(Grant pending, Socket socket, int tunerCrc) {
+        synchronized (this) {
+            if (!isCurrentGrant(pending, socket)) {
+                return TuneVerificationFailure.CONNECTION_CHANGED;
+            }
+        }
+        ConfigurationImage image = pending.ecu.getControllerConfiguration();
+        if (image == null || image.getSize() > 0xffff) {
+            return TuneVerificationFailure.OWNER_TUNE_MISMATCH;
+        }
+        Integer ecuCrc = pending.ecu.getValidatedCrcFromController(image.getSize());
+        if (ecuCrc == null) {
+            return TuneVerificationFailure.NO_CRC_REPLY;
+        }
+        if (ecuCrc != IoHelper.getCrc32(image.getContent())) {
+            return TuneVerificationFailure.OWNER_TUNE_MISMATCH;
+        }
+        return ecuCrc == tunerCrc ? null : TuneVerificationFailure.OPERATOR_TUNE_MISMATCH;
+    }
+
+    private boolean isCurrentGrant(Grant pending, Socket socket) {
+        return socket == tunnelSocket && !socket.isClosed() && operatorAttached && grant == pending
+            && owner.getBinaryProtocol() == pending.ecu && !pending.ecu.isClosed()
+            && pending.requestedDeadline - System.nanoTime() > 0;
     }
 
     synchronized void updateTuningLease(Socket socket, String requestId, Instant expiresAt) {

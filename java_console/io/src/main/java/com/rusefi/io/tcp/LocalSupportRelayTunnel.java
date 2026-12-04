@@ -37,6 +37,7 @@ import java.util.function.Consumer;
  * Never opens an ECU port; the owner connects to LocalReadOnlyEcuServer instead.
  */
 public final class LocalSupportRelayTunnel implements Closeable {
+    public static final String TUNING_UNAVAILABLE = "{\"type\":\"control\",\"tuningUnavailable\":true}";
     public static final String FIRMWARE_REVIEW_REQUEST = "{\"type\":\"maintenance\",\"action\":\"request-firmware-review\"}";
     public static final String FIRMWARE_REVIEW_APPROVED = "{\"type\":\"maintenance\",\"action\":\"review-approved\"}";
     public static final String FIRMWARE_REVIEW_DECLINED = "{\"type\":\"maintenance\",\"action\":\"review-declined\"}";
@@ -595,6 +596,10 @@ public final class LocalSupportRelayTunnel implements Closeable {
 
     public boolean revokeLease() {
         return sendOwnerControl("{\"type\":\"lease\",\"action\":\"revoke\"}");
+    }
+
+    void notifyTuningUnavailable() {
+        sendOwnerControl(TUNING_UNAVAILABLE);
     }
 
     public boolean grantLease(String requestId) {
