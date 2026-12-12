@@ -13,6 +13,7 @@ local function clearRetard()
     if applyingRetard then
         setTimingAdd(0)
         applyingRetard = false
+        print("TCU 1F5 timing retard cleared")
     end
 end
 
@@ -39,9 +40,10 @@ local function onTransmissionStatus(bus, id, dlc, data)
             commanded > lastCommanded and commanded <= 6 then
             shiftTimer:reset()
             haveUpshift = true
-            if retardDegrees > 0 then
+            if retardDegrees > 0 and not applyingRetard then
                 setTimingAdd(-retardDegrees)
                 applyingRetard = true
+                print("TCU 1F5 timing retard applied: " .. retardDegrees .. " deg")
             end
         else
             clearRetard()
