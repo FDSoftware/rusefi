@@ -1,8 +1,8 @@
 -- GM 6L transmission general status (0x1F5). Commanded gear is the
 -- automatic shift destination. Driver target gear is a separate signal.
 -- Leave retardDegrees at zero to log shifts. Both settings are examples.
-local retardDegrees = 0
-local retardSeconds = 0.10
+local retardDegrees = 10
+local retardSeconds = 0.50
 
 local shiftTimer = Timer.new()
 local haveUpshift = false
