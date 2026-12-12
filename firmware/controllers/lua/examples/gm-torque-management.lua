@@ -4,6 +4,8 @@
 local retardDegrees = 10
 local retardSeconds = 0.50
 
+global_can_data = {}
+
 local shiftTimer = Timer.new()
 local haveUpshift = false
 local applyingRetard = false
