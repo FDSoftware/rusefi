@@ -1,20 +1,21 @@
 -- GM 6L transmission general status (0x1F5). Commanded gear is the
 -- automatic shift destination. Driver target gear is a separate signal.
--- Leave retardDegrees at zero to log shifts. Both settings are examples.
-local retardDegrees = 10
+-- retardAmount uses RPM (X) and MAP in kPa (Y). Cells are positive degrees
+-- of retard, sampled at each upshift command. Zero requests no retard.
+local retardTable = findTableIndex("retardAmount")
 local retardSeconds = 0.50
 
 global_can_data = {}
 
 local shiftTimer = Timer.new()
 local haveUpshift = false
-local applyingRetard = false
+local appliedDegrees = 0
 local lastEstimated, lastCommanded, lastDirection, lastDriverTarget
 
 local function clearRetard()
-    if applyingRetard then
+    if appliedDegrees > 0 then
         setTimingAdd(0)
-        applyingRetard = false
+        appliedDegrees = 0
         print("TCU 1F5 timing retard cleared")
     end
 end
@@ -42,9 +43,14 @@ local function onTransmissionStatus(bus, id, dlc, data)
             commanded > lastCommanded and commanded <= 6 then
             shiftTimer:reset()
             haveUpshift = true
-            if retardDegrees > 0 and not applyingRetard then
+            local rpm = getSensor("Rpm")
+            local map = getSensor("Map")
+            local retardDegrees = retardTable and rpm and map and table3d(retardTable, rpm, map)
+            if not retardDegrees or retardDegrees <= 0 then
+                clearRetard()
+            elseif retardDegrees ~= appliedDegrees then
                 setTimingAdd(-retardDegrees)
-                applyingRetard = true
+                appliedDegrees = retardDegrees
                 print("TCU 1F5 timing retard applied: " .. retardDegrees .. " deg")
             end
         else
@@ -70,7 +76,7 @@ setTickRate(100)
 
 function onTick()
     -- Release the timing offset even if no further CAN frames arrive.
-    if applyingRetard and shiftTimer:getElapsedSeconds() >= retardSeconds then
+    if appliedDegrees > 0 and shiftTimer:getElapsedSeconds() >= retardSeconds then
         clearRetard()
     end
 end
