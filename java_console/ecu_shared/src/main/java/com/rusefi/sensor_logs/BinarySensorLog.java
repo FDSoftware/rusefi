@@ -109,18 +109,12 @@ public class BinarySensorLog<T extends BinaryLogEntry> {
         if (stream == null) {
             throw new IOException("Data log is not open");
         }
-        stream.write(0);
-        stream.write(counter++);
         long now = timeProvider.currentTimestamp();
-        stream.writeShort((int) (now * 100));
 
         ByteArrayOutputStream baos = new ByteArrayOutputStream();
         DataOutputStream dos = new DataOutputStream(baos);
         if (writeTime) {
-            if (firstRowTimestamp < 0) {
-                firstRowTimestamp = now;
-            }
-            dos.writeFloat((now - firstRowTimestamp) / 1000f);
+            dos.writeFloat(firstRowTimestamp < 0 ? 0 : (now - firstRowTimestamp) / 1000f);
         }
 
         for (T sensor : entries) {
@@ -136,8 +130,15 @@ public class BinarySensorLog<T extends BinaryLogEntry> {
         for (byte b : byteArray) {
             checkSum += b;
         }
+        stream.write(0);
+        stream.write(counter);
+        stream.writeShort((int) (now * 100));
         stream.write(byteArray);
         stream.write(checkSum);
+        if (writeTime && firstRowTimestamp < 0) {
+            firstRowTimestamp = now;
+        }
+        counter++;
 
         if (counter % 20 == 0) {
             // for not flush on each block of data but still flush
@@ -182,11 +183,11 @@ public class BinarySensorLog<T extends BinaryLogEntry> {
         stream.writeShort(fieldCount);
 
         if (writeTime) {
-            writeField(MLG_TYPE_FLOAT, GAUGE_NAME_TIME, "s", 1, 3, "");
+            writeField(MLG_TYPE_FLOAT, GAUGE_NAME_TIME, "s", 1, 0, 3, 0, "");
         }
         for (BinaryLogEntry sensor : entries) {
-            writeField(sensor.getByteSize(), sensor.getName(), sensor.getUnit(), sensor.getScale(), 2,
-                    sensor.getCategory().getName());
+            writeField(sensor.getByteSize(), sensor.getName(), sensor.getUnit(), sensor.getScale(),
+                    sensor.getTransform(), sensor.getPrecision(), sensor.getStyle(), sensor.getCategoryName());
         }
 
         if (stream.size() != headerSize) {
@@ -195,18 +196,20 @@ public class BinarySensorLog<T extends BinaryLogEntry> {
         stream.write(info);
     }
 
-    private void writeField(int type, String name, String unit, float scale, int precision, String category)
+    private void writeField(int type, String name, String unit, float scale, float transform,
+                            int precision, int style, String category)
             throws IOException {
         // 0000h
         stream.write(type);
         // 0001h
         writeLine(stream, name, 34);
         // 0023h
-        writeLine(stream, unit, 11);
+        writeLine(stream, unit, 10);
+        stream.write(style);
         // 002Eh scale
         stream.writeFloat(scale);
-        // 0032h zeroes
-        stream.writeInt(0);
+        // 0032h translation before scaling
+        stream.writeFloat(transform);
         // 0036h precision
         stream.write(precision);
         // 0037h category string

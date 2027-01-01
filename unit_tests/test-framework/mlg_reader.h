@@ -31,6 +31,7 @@ public:
 }
 private:
   std::ifstream ifs;
+  bool readNextBlock();
   void readLoggerFieldData();
   int readRecordsMetadata(std::ifstream &ifs, int numberOfFields);
 

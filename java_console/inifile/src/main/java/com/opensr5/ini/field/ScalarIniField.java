@@ -14,14 +14,21 @@ public class ScalarIniField extends IniField {
     private final double multiplier;
     private final String scaleExpression;
     private final String translateExpression;
+    private final boolean unsigned32;
 
     public ScalarIniField(String name, int offset, String unit, FieldType type, double multiplier, String digits,
                           double serializationOffset) {
-        this(name, offset, unit, type, multiplier, digits, serializationOffset, null, null);
+        this(name, offset, unit, type, multiplier, digits, serializationOffset, null, null, false);
+    }
+
+    public ScalarIniField(String name, int offset, String unit, FieldType type, double multiplier, String digits,
+                          double serializationOffset, boolean unsigned32) {
+        this(name, offset, unit, type, multiplier, digits, serializationOffset, null, null, unsigned32);
     }
 
     private ScalarIniField(String name, int offset, String unit, FieldType type, double multiplier, String digits,
-                           double serializationOffset, String scaleExpression, String translateExpression) {
+                           double serializationOffset, String scaleExpression, String translateExpression,
+                           boolean unsigned32) {
         super(name, offset);
         this.unit = unit;
         this.type = Objects.requireNonNull(type);
@@ -32,6 +39,7 @@ public class ScalarIniField extends IniField {
         this.multiplier = multiplier;
         this.scaleExpression = scaleExpression;
         this.translateExpression = translateExpression;
+        this.unsigned32 = unsigned32;
     }
 
     @Override
@@ -64,6 +72,10 @@ public class ScalarIniField extends IniField {
         return translateExpression;
     }
 
+    public boolean isUnsigned32() {
+        return unsigned32;
+    }
+
     @Override
     public <T> T accept(IniFieldVisitor<T> visitor) {
         return visitor.visit(this);
@@ -87,7 +99,8 @@ public class ScalarIniField extends IniField {
 
     public static ScalarIniField parse(LinkedList<String> list) {
         String name = list.get(0);
-        FieldType type = FieldType.parseTs(list.get(2));
+        String typeName = list.get(2);
+        FieldType type = FieldType.parseTs(typeName);
         int offsetWithinConfigurationImage = Integer.parseInt(list.get(3));
         String digits = list.get(9);
 
@@ -97,7 +110,8 @@ public class ScalarIniField extends IniField {
 
         // Keep dynamic presentation metadata separate from the base values used for tune I/O.
         return new ScalarIniField(name, offsetWithinConfigurationImage, unit, type, IniField.parseDouble(scale),
-            digits, IniField.parseDouble(translate), dynamicExpression(scale), dynamicExpression(translate));
+            digits, IniField.parseDouble(translate), dynamicExpression(scale), dynamicExpression(translate),
+            typeName.equalsIgnoreCase("u32"));
     }
 
     private static String dynamicExpression(String value) {

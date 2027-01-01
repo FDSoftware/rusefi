@@ -10,13 +10,13 @@
 
 #include <filesystem>
 #include <fstream>
+#include <cstring>
 #include <set>
 #include <string>
 #include <vector>
 
-// [tag:mlg_open_issue_reproductions] These tests intentionally assert current
-// defects/limitations in docs/mlg-logging-fixes.md. Change the expectations when
-// fixing each issue; do not treat the observed behavior as the desired contract.
+// [tag:mlg_open_issue_reproductions] #10390 regression tests and characterizations
+// of remaining SD logging limitations.
 namespace {
 
 class CaptureWriter : public Writer {
@@ -48,6 +48,8 @@ struct EncodedField {
 	uint8_t type;
 	const char* name;
 	std::vector<uint8_t> sample;
+	float scale = 1;
+	float transform = 0;
 };
 
 std::filesystem::path fixturePath() {
@@ -57,7 +59,8 @@ std::filesystem::path fixturePath() {
 		+ "_" + info->name() + ".mlg");
 }
 
-void writeFixture(const std::filesystem::path& path, const std::vector<EncodedField>& fields) {
+void writeFixture(const std::filesystem::path& path, const std::vector<EncodedField>& fields,
+		bool marker = false, bool trailingMarker = false) {
 	// Encode independently of Field, MlgDataType and either reader's size table.
 	std::string payload;
 	for (const auto& field : fields) {
@@ -75,7 +78,12 @@ void writeFixture(const std::filesystem::path& path, const std::vector<EncodedFi
 		std::string descriptor(89, '\0');
 		descriptor[0] = field.type;
 		descriptor.replace(1, strlen(field.name), field.name);
-		putUnsignedBE(descriptor, 46, 0x3f800000, 4); // Scale 1.0, translation 0.
+		uint32_t scaleBits;
+		uint32_t transformBits;
+		std::memcpy(&scaleBits, &field.scale, sizeof(scaleBits));
+		std::memcpy(&transformBits, &field.transform, sizeof(transformBits));
+		putUnsignedBE(descriptor, 46, scaleBits, 4);
+		putUnsignedBE(descriptor, 50, transformBits, 4);
 		descriptor[54] = field.type == 7 ? 1 : 0;
 		bytes += descriptor;
 	}
@@ -84,10 +92,23 @@ void writeFixture(const std::filesystem::path& path, const std::vector<EncodedFi
 		checksum += byte;
 	}
 	for (int i = 0; i < 2; i++) {
+		if (marker && i == 0) {
+			std::string block(54, '\0');
+			block[0] = 1;
+			block[1] = 0x7f;
+			block.replace(4, 8, "marker: ");
+			bytes += block;
+		}
 		bytes.append(4, '\0');
 		bytes[bytes.size() - 3] = i;
 		bytes += payload;
 		bytes.push_back(static_cast<char>(checksum));
+	}
+	if (trailingMarker) {
+		std::string block(54, '\0');
+		block[0] = 1;
+		block.replace(4, 8, "marker: ");
+		bytes += block;
 	}
 	std::ofstream file(path, std::ios::binary);
 	ASSERT_TRUE(file.is_open());
@@ -218,8 +239,16 @@ TEST(MlgOpenIssues, LuaIncludesLtftCounterButOmitsIteratedTrims) {
 	}
 }
 
-TEST(MlgOpenIssues, LegacyReaderSwapsIntegerSignedness) {
+TEST(MlgOpenIssues, LegacyReaderPreservesIntegerSignedness) {
 	const auto path = fixturePath();
+	const auto rawPath = path.string() + ".raw";
+	{
+		std::ofstream raw(rawPath, std::ios::binary);
+		raw.write("\x80\x00\x00\x01", 4);
+	}
+	std::ifstream raw(rawPath, std::ios::binary);
+	ASSERT_TRUE(raw.is_open());
+	EXPECT_EQ(0x80000001u, readSwappedUnsignedInt(&raw));
 	writeFixture(path, {
 		{0, "u8", {0xc8}},                          // 200
 		{1, "s8", {0xf6}},                          // -10
@@ -233,13 +262,12 @@ TEST(MlgOpenIssues, LegacyReaderSwapsIntegerSignedness) {
 	reader.openMlg(path.string());
 	for (int i = 0; i < 2; i++) {
 		const auto& values = reader.readBlock();
-		// Issue 7: assert the wrong decoded values, not just enum ordinals.
-		EXPECT_FLOAT_EQ(-56, values.at("u8"));
-		EXPECT_FLOAT_EQ(246, values.at("s8"));
-		EXPECT_FLOAT_EQ(-5536, values.at("u16"));
-		EXPECT_FLOAT_EQ(64302, values.at("s16"));
-		EXPECT_FLOAT_EQ(-2147483648.0f, values.at("u32"));
-		EXPECT_FLOAT_EQ(4294967040.0f, values.at("s32"));
+		EXPECT_FLOAT_EQ(200, values.at("u8"));
+		EXPECT_FLOAT_EQ(-10, values.at("s8"));
+		EXPECT_FLOAT_EQ(60000, values.at("u16"));
+		EXPECT_FLOAT_EQ(-1234, values.at("s16"));
+		EXPECT_FLOAT_EQ(2147483648.0f, values.at("u32"));
+		EXPECT_FLOAT_EQ(-256, values.at("s32"));
 		EXPECT_FLOAT_EQ(1.5f, values.at("float"));
 	}
 	EXPECT_TRUE(reader.eof());
@@ -247,7 +275,18 @@ TEST(MlgOpenIssues, LegacyReaderSwapsIntegerSignedness) {
 	expectCsv(path, "u8,s8,u16,s16,u32,s32,float", "200,-10,60000,-1234,2147483648,-256,1.5");
 }
 
-TEST(MlgOpenIssues, LegacyReaderTreatsInt64AsByteAndLosesAlignment) {
+TEST(MlgOpenIssues, LegacyReaderTranslatesBeforeRoundingToSnapshotPrecision) {
+	const auto path = fixturePath();
+	writeFixture(path, {
+		{4, "offset", {0x80, 0x00, 0x00, 0x01}, 0.5f, -2147483648.0f},
+	});
+	BinarySensorReader reader;
+	reader.openMlg(path.string());
+	// #10390: converting the raw U32 to float loses the low bit before translation.
+	EXPECT_FLOAT_EQ(0.5f, reader.readBlock().at("offset"));
+}
+
+TEST(MlgOpenIssues, LegacyReaderReadsInt64AndPreservesAlignment) {
 	const auto path = fixturePath();
 	writeFixture(path, {
 		{6, "s64", {0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x80}}, // -128
@@ -256,10 +295,51 @@ TEST(MlgOpenIssues, LegacyReaderTreatsInt64AsByteAndLosesAlignment) {
 	BinarySensorReader reader;
 	reader.openMlg(path.string());
 	const auto& values = reader.readBlock();
-	// Issue 7: only the first byte of S64 is consumed. The next field reads the
-	// second byte, and the next block begins inside the original S64 payload.
-	EXPECT_FLOAT_EQ(255, values.at("s64"));
-	EXPECT_FLOAT_EQ(-1, values.at("sentinel"));
-	EXPECT_THROW(reader.readBlock(), std::runtime_error);
+	EXPECT_FLOAT_EQ(-128, values.at("s64"));
+	EXPECT_FLOAT_EQ(42, values.at("sentinel"));
+	const auto& second = reader.readBlock();
+	EXPECT_FLOAT_EQ(-128, second.at("s64"));
+	EXPECT_FLOAT_EQ(42, second.at("sentinel"));
+	EXPECT_TRUE(reader.eof());
 	expectCsv(path, "s64,sentinel", "-128,42");
+}
+
+TEST(MlgOpenIssues, LegacyReaderAppliesTransformThenScaleAndSkips54ByteMarker) {
+	const auto path = fixturePath();
+	writeFixture(path, {
+		{7, "converted", {0x3f, 0xc0, 0x00, 0x00}, 100, -1}, // (1.5 - 1) * 100
+		{6, "s64", {0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x80}},
+	}, true);
+	BinarySensorReader reader;
+	reader.openMlg(path.string());
+	for (int i = 0; i < 2; i++) {
+		const auto& values = reader.readBlock();
+		EXPECT_FLOAT_EQ(50, values.at("converted"));
+		EXPECT_FLOAT_EQ(-128, values.at("s64"));
+	}
+	EXPECT_TRUE(reader.eof());
+}
+
+TEST(MlgOpenIssues, LegacyReaderStopsAfterCompleteTrailingMarker) {
+	const auto path = fixturePath();
+	writeFixture(path, {{0, "sample", {42}}}, false, true);
+	BinarySensorReader reader;
+	reader.openMlg(path.string());
+	int rows = 0;
+	reader.readMlg([&](std::map<const std::string, float>& values) {
+		rows++;
+		EXPECT_FLOAT_EQ(42, values.at("sample"));
+	});
+	EXPECT_EQ(2, rows);
+	EXPECT_TRUE(reader.eof());
+}
+
+TEST(MlgOpenIssues, LegacyReaderRejectsTruncatedTrailingMarker) {
+	const auto path = fixturePath();
+	writeFixture(path, {{0, "sample", {42}}}, false, true);
+	std::filesystem::resize_file(path, std::filesystem::file_size(path) - 1);
+	BinarySensorReader reader;
+	reader.openMlg(path.string());
+	EXPECT_THROW(reader.readMlg([](std::map<const std::string, float>&) {}),
+		std::runtime_error);
 }

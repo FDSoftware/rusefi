@@ -224,9 +224,13 @@ set the RTC manually in UTC if it previously held local time: the stored date
 has no timezone marker. RTC-derived filenames and consumers of the calendar
 such as the E90 cluster clock will also reflect UTC after synchronization.
 
-`MslToCsv` in `:mcp_ecu` validates descriptor lengths and
-checksums and preserves logged fields; it skips the prefix counter/timestamp and
-does not validate their continuity.
+The viewer, autotune replay and `MslToCsv` share `MlgReader` in `:models`.
+It accepts a zero information offset, checks descriptor lengths and payload
+checksums, and skips complete 54-byte markers. Consecutive entirely zero blocks
+(including counter and timestamp) signal a possible unwritten tail and fail
+the read. This check cannot locate the exact last valid sample or detect all
+stale sectors. CSV preserves logged fields; only the viewer and replay synthesize
+time from block timestamps when a `Time` field is absent.
 
 ### Trigger tooth log (`sdLoggerTooth`)
 

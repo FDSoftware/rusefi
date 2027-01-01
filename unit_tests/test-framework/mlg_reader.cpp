@@ -9,44 +9,58 @@
 #include <stdexcept> // For std::runtime_error
 #include <chrono>    // For time-related operations
 #include <ctime>     // For std::put_time and std::localtime
+#include <cstring>
 #include "mlg_reader.h"
 #define FIXED_HEADER_SIZE 24
 
 int readSwappedInt(std::ifstream *ifs) {
+	uint32_t bits = readSwappedUnsignedInt(ifs);
 	int32_t value;
-	if (!ifs->read(reinterpret_cast<char*>(&value), sizeof(value))) {
+	std::memcpy(&value, &bits, sizeof(value));
+	return value;
+}
+
+int64_t readSwappedLong(std::ifstream *ifs) {
+	uint8_t bytes[8];
+	if (!ifs->read(reinterpret_cast<char*>(bytes), sizeof(bytes))) {
 		throw std::runtime_error("Error reading value");
 	}
-	uint32_t swapped_value = ((value & 0x000000FF) << 24)
-			| ((value & 0x0000FF00) << 8) | ((value & 0x00FF0000) >> 8)
-			| ((value & 0xFF000000) >> 24);
-	return static_cast<int32_t>(swapped_value);
+	uint64_t bits = 0;
+	for (uint8_t byte : bytes) {
+		bits = (bits << 8) | byte;
+	}
+	int64_t value;
+	std::memcpy(&value, &bits, sizeof(value));
+	return value;
+}
+
+uint32_t readSwappedUnsignedInt(std::ifstream *ifs) {
+	uint8_t bytes[4];
+	if (!ifs->read(reinterpret_cast<char*>(bytes), sizeof(bytes))) {
+		throw std::runtime_error("Error reading value");
+	}
+	return (static_cast<uint32_t>(bytes[0]) << 24)
+			| (static_cast<uint32_t>(bytes[1]) << 16)
+			| (static_cast<uint32_t>(bytes[2]) << 8)
+			| static_cast<uint32_t>(bytes[3]);
 }
 
 float readSwappedFloat(std::ifstream *ifs) {
-	int value;
-	if (!ifs->read(reinterpret_cast<char*>(&value), sizeof(value))) {
-		throw std::runtime_error("Error reading value");
-	}
-	union {
-		float f;
-		uint32_t i;
-	} converter;
-	uint32_t swapped_bytes = ((value & 0x000000FF) << 24)
-			| ((value & 0x0000FF00) << 8) | ((value & 0x00FF0000) >> 8)
-			| ((value & 0xFF000000) >> 24);
-
-	converter.i = swapped_bytes;
-	return converter.f;
+	uint32_t bits = readSwappedUnsignedInt(ifs);
+	float value;
+	std::memcpy(&value, &bits, sizeof(value));
+	return value;
 }
 
 int16_t readSwappedShort(std::ifstream *ifs) {
-	int16_t value;
-	if (!ifs->read(reinterpret_cast<char*>(&value), sizeof(value))) {
+	uint8_t bytes[2];
+	if (!ifs->read(reinterpret_cast<char*>(bytes), sizeof(bytes))) {
 		throw std::runtime_error("Error reading value");
 	}
-	uint16_t swapped_value = ((value & 0x00FF) << 8) | ((value & 0xFF00) >> 8);
-	return static_cast<int16_t>(swapped_value);
+	uint16_t bits = (static_cast<uint16_t>(bytes[0]) << 8) | bytes[1];
+	int16_t value;
+	std::memcpy(&value, &bits, sizeof(value));
+	return value;
 }
 
 int8_t readByte(std::ifstream *ifs) {
@@ -127,19 +141,33 @@ void BinarySensorReader::readLoggerFieldData() {
 }
 
 std::map<const std::string, float>& BinarySensorReader::readBlock() {
-	uint8_t blockType = static_cast<uint8_t>(readByte(&ifs)); // Use the new helper
-	/*uint8_t counter = */(void)readByte(&ifs);
-
-	if (blockType == 0) {
-		readLoggerFieldData();
-	} else if (blockType == 1) {
-		throw std::runtime_error("todo support markers");
-	} else {
-		throw std::runtime_error(
-				"Unexpected block type " + std::to_string(blockType));
+	if (!readNextBlock()) {
+		throw std::runtime_error("No data record available");
 	}
-
 	return currentSnapshot;
+}
+
+bool BinarySensorReader::readNextBlock() {
+	while (true) {
+		if (ifs.peek() == EOF) {
+			return false;
+		}
+		uint8_t blockType = static_cast<uint8_t>(readByte(&ifs));
+		/*uint8_t counter = */(void)readByte(&ifs);
+
+		if (blockType == 0) {
+			readLoggerFieldData();
+			return true;
+		} else if (blockType == 1) {
+			char marker[52];
+			if (!ifs.read(marker, sizeof(marker))) {
+				throw std::runtime_error("Truncated MLG marker");
+			}
+		} else {
+			throw std::runtime_error(
+					"Unexpected block type " + std::to_string(blockType));
+		}
+	}
 }
 
 void BinarySensorReader::openMlg(const std::string fileName) {
@@ -215,8 +243,8 @@ void BinarySensorReader::openMlg(const std::string fileName) {
 }
 
 void BinarySensorReader::readMlg(mlg_logline_callback_t callback) {
-	while (!eof()) {
-		callback(readBlock());
+	while (readNextBlock()) {
+		callback(currentSnapshot);
 	}
 
 	std::cout << "Got " << recordCounter << " record(s)" << std::endl;

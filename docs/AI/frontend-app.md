@@ -594,6 +594,16 @@ and strings are excluded from this raw recorder. It acquires a full-output
 lease and writes a row only from a complete output snapshot of the current
 poll generation. Stop closes the file and releases the lease.
 
+The console and MCP log raw samples with the INI conversion in the MLG
+descriptor: `(raw + transform) * scale`. The output-channel parser retains
+U32 signedness separately from the shared tune field type. Use the bytes or
+rusEFI CSV export to check high-bit U32 values: the tested MegaLogViewer and
+TunerStudio reader APIs returned signed floats for these samples. Fixed-point
+`[Datalog]` formats supply decimal precision, `%d` uses zero, and missing or
+unsupported formats use two digits. Units occupy at most ten bytes; the next
+byte is the display style. A provider failure leaves the row counter and
+first-sample time unchanged.
+
 `BinarySensorLog` puts a float `Time` field (seconds since the first row)
 ahead of the recorded channels in every profile (`[tag:mlg_time_field]`).
 rusEFI Online (msqur, `src/mlg.format.php`) finds fields by normalized

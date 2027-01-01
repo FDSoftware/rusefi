@@ -1,12 +1,18 @@
 package com.rusefi.mcp;
 
 import com.rusefi.core.SensorCategory;
+import com.rusefi.ini.reader.IniFileReaderUtil;
+import com.rusefi.logview.BinaryLogReader;
+import com.rusefi.logview.CsvLogReader;
 import com.rusefi.sensor_logs.BinaryLogEntry;
 import com.rusefi.sensor_logs.BinarySensorLog;
+import com.rusefi.sensor_logs.CustomBinaryLogEntry;
 import com.rusefi.sensor_logs.MlgTune;
+import com.rusefi.sensor_logs.SensorLogger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
@@ -41,6 +47,126 @@ class MslToCsvTest {
         } finally {
             Locale.setDefault(previous);
         }
+    }
+
+    @Test
+    void sdHeaderWithoutInformationBlock() throws IOException {
+        byte[] bytes = sdFixture();
+        // #10390: the SD writer uses zero when no information block is present.
+        CsvLogReader log = BinaryLogReader.read(new ByteArrayInputStream(bytes));
+        assertEquals(2, log.sampleCount());
+        assertEquals(4294967295L, log.value(0, 5));
+        assertEquals(-5000000000L, log.value(1, 7));
+        assertEquals(3.5, log.value(1, 8));
+        assertEquals(2, convertFixture(bytes).recordCount);
+    }
+
+    @Test
+    void fractionalScaleAndCounterWrap() throws IOException {
+        byte[] bytes = sdFixture();
+        ByteBuffer header = ByteBuffer.wrap(bytes);
+        int data = header.getInt(16);
+        header.putInt(8, 1798674664);
+        header.putFloat(24 + 46, 0.125f);
+        bytes[24 + 54] = 2;
+        bytes[data + 1] = (byte) 255;
+        bytes[data + 31 + 1] = 0;
+        CsvLogReader log = BinaryLogReader.read(new ByteArrayInputStream(bytes));
+        assertEquals(31.875, log.value(1, 1));
+        MslToCsv.Result csv = convertFixture(bytes);
+        assertEquals(2, csv.recordCount);
+        assertTrue(Files.readAllLines(csv.path).get(2).startsWith("31.88,"));
+    }
+
+    @Test
+    void markerBetweenSamplesAcrossTimestampWrap() throws IOException {
+        byte[] original = binaryFixture();
+        int marker = ByteBuffer.wrap(original).getInt(16) + 31;
+        byte[] bytes = Arrays.copyOf(original, original.length + 54);
+        System.arraycopy(original, marker, bytes, marker + 54, 31);
+        Arrays.fill(bytes, marker, marker + 54, (byte) 0);
+        bytes[marker] = 1;
+        bytes[marker + 1] = 1;
+        bytes[marker + 4] = 'A';
+        bytes[marker + 54 + 1] = 2;
+        byte[] truncated = Arrays.copyOf(bytes, marker + 53);
+        assertThrows(IOException.class, () -> BinaryLogReader.read(new ByteArrayInputStream(truncated)));
+        assertThrows(IOException.class, () -> convertFixture(truncated));
+        byte[] trailing = Arrays.copyOf(bytes, marker + 54);
+        assertEquals(1, BinaryLogReader.read(new ByteArrayInputStream(trailing)).sampleCount());
+        assertEquals(1, convertFixture(trailing).recordCount);
+        CsvLogReader log = BinaryLogReader.read(new ByteArrayInputStream(bytes));
+        assertEquals(2, log.sampleCount());
+        assertEquals(0.00016, log.value(1, 0), 1e-10);
+        assertEquals(3.5, log.value(1, 8));
+        assertEquals(2, convertFixture(bytes).recordCount);
+    }
+
+    @Test
+    void rejectsOverlappingHeaderOffsets() throws IOException {
+        byte[] bytes = binaryFixture();
+        ByteBuffer header = ByteBuffer.wrap(bytes);
+        for (int info : new int[]{header.getInt(12) - 1, header.getInt(16) + 1}) {
+            header.putInt(12, info);
+            assertThrows(IOException.class, () -> BinaryLogReader.read(new ByteArrayInputStream(bytes)));
+            assertThrows(IOException.class, () -> convertFixture(bytes));
+        }
+        header.putInt(12, 0).putInt(16, 24);
+        assertThrows(IOException.class, () -> BinaryLogReader.read(new ByteArrayInputStream(bytes)));
+        assertThrows(IOException.class, () -> convertFixture(bytes));
+    }
+
+    @Test
+    void preallocatedSdTailIsNotReportedAsSamples() throws IOException {
+        byte[] original = sdFixture();
+        int start = ByteBuffer.wrap(original).getInt(16);
+        Arrays.fill(original, start, original.length, (byte) 0);
+        original[start + 31 + 1] = 1; // Legitimate zero payloads still have a rolling counter.
+        assertEquals(2, BinaryLogReader.read(new ByteArrayInputStream(original)).sampleCount());
+        assertEquals(2, convertFixture(original).recordCount);
+        byte[] bytes = Arrays.copyOf(original, original.length + 2 * 31);
+        // #10390: unwritten sectors pass the additive checksum.
+        assertThrows(IOException.class, () -> BinaryLogReader.read(new ByteArrayInputStream(bytes)));
+        assertThrows(IOException.class, () -> convertFixture(bytes));
+    }
+
+    private MslToCsv.Result convertFixture(byte[] bytes) throws IOException {
+        Path input = directory.resolve("fixture.mlg");
+        Files.write(input, bytes);
+        return MslToCsv.convert(input, Files.createTempDirectory(directory, "out").resolve("fixture.csv"));
+    }
+
+    private static byte[] sdFixture() throws IOException {
+        byte[] bytes = binaryFixture();
+        ByteBuffer header = ByteBuffer.wrap(bytes);
+        int descriptorEnd = header.getInt(12);
+        int dataBegin = header.getInt(16);
+        header.putInt(12, 0).putInt(16, descriptorEnd);
+        System.arraycopy(bytes, dataBegin, bytes, descriptorEnd, bytes.length - dataBegin);
+        return Arrays.copyOf(bytes, bytes.length - (dataBegin - descriptorEnd));
+    }
+
+    @Test
+    void convertsIniOutputChannelsFromRawSnapshot() throws IOException {
+        Path ini = directory.resolve("trim.ini");
+        Files.writeString(ini, "[MegaTune]\nsignature = test\n[Constants]\nendianness = big\n"
+                + "pageSize = 0\npageReadCommand = R\nochBlockSize = 12\n[OutputChannels]\n"
+                + "trim = scalar, F32, 0, \"%\", 100, -1\n"
+                + "signedValue = scalar, S32, 4, \"\", 1, 0\n"
+                + "unsignedValue = scalar, U32, 8, \"\", 1, 0\n"
+                + "[Datalog]\nentry = trim, \"STFT\", float, \"%.3f\"\n"
+                + "entry = signedValue, \"Signed\", int, \"%d\"\n"
+                + "entry = unsignedValue, \"Unsigned\", int, \"%d\"\n");
+        byte[] response = ByteBuffer.allocate(13).put((byte) 0).putFloat(0.95f)
+                .putInt(-42).putInt(0x80000001).array();
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        BinarySensorLog<CustomBinaryLogEntry> logger = new BinarySensorLog<>(entry -> entry.getValue(response),
+                SensorLogger.getOutputChannels(IniFileReaderUtil.readIniFile(ini.toString())), bytes);
+        logger.writeSensorLogLineChecked();
+        logger.close();
+        // #10390: exercise the full path from an INI through the logger to CSV.
+        assertEquals("Time (s),STFT (%),Signed,Unsigned\n0.000,-5.000,-42,2147483649\n",
+                Files.readString(convertFixture(bytes.toByteArray()).path));
     }
 
     @Test

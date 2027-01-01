@@ -54,7 +54,7 @@ public class SensorLogger {
             IniField field = fieldsByName.get(entry.getChannel());
             // Computed and host-only channels (including TS 'time') have no raw field.
             if (isRecordable(field)) {
-                outputChannels.add(new CustomBinaryLogEntry(entry.getLabel(), field, byteOrder));
+                outputChannels.add(new CustomBinaryLogEntry(entry.getLabel(), field, byteOrder, entry.getPrecision()));
                 labeledFields.add(field);
             }
         }

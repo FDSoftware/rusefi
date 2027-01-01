@@ -290,10 +290,12 @@ empty cell. No timestamp column is synthesized from the wrapping record header;
 a logged `Time` field is exported like any other field. Text MSL input must have
 a tab-separated field-name row, units row, and data rows with matching widths.
 Binary checksum mismatches, truncated records, unsupported scalar/block types,
-and inconsistent headers fail conversion. Marker blocks are not supported.
+and inconsistent headers fail conversion. Complete 54-byte markers are skipped.
+Repeated entirely zero blocks cause an error because an interrupted SD recording
+can contain unwritten space that passes the payload checksum.
 
-The converter lives in `:mcp_ecu` as `com.rusefi.mcp.MslToCsv`, adapted from
-`misc/mlg2csv/MlgToCsv.java` on `at32-vovansss`. It streams records and can also run
+The converter lives in `:mcp_ecu` as `com.rusefi.mcp.MslToCsv`. It shares the
+streaming `MlgReader` decoder with the viewer and can also run
 as a CLI after building `./gradlew :mcp_ecu:fatJar` (substitute the built jar path):
 
 ```bash

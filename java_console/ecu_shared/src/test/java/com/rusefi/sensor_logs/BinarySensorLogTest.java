@@ -1,5 +1,7 @@
 package com.rusefi.sensor_logs;
 
+import com.opensr5.ini.field.ScalarIniField;
+import com.rusefi.config.FieldType;
 import com.rusefi.core.SensorCategory;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -25,6 +27,62 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 class BinarySensorLogTest {
     @TempDir
     Path tempDir;
+
+    @Test
+    void failedValueDoesNotEmitRecordOrConsumeTimeOriginAndMetadataHasIndependentWidths() throws Exception {
+        AtomicBoolean fail = new AtomicBoolean(true);
+        ScalarIniField unsigned = new ScalarIniField("unsigned", 0, "0123456789X",
+                FieldType.INT, 0.5, "0", 2, true);
+        CustomBinaryLogEntry entry = new CustomBinaryLogEntry("unsigned", unsigned, ByteOrder.BIG_ENDIAN, 3);
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        BinarySensorLog<CustomBinaryLogEntry> log = new BinarySensorLog<>(ignored -> {
+            if (fail.getAndSet(false)) {
+                throw new IllegalStateException("transient");
+            }
+            return Double.valueOf(0x80000001L);
+        }, Collections.singletonList(entry), output);
+        assertThrows(IllegalStateException.class, log::writeSensorLogLine);
+        log.writeSensorLogLine();
+        log.close();
+
+        byte[] bytes = output.toByteArray();
+        assertEquals(4, bytes[24 + 89]);
+        assertEquals(0, bytes[24 + 89 + 45], "style is independent of units");
+        assertEquals("0123456789", fieldText(bytes, 1, 35, 10));
+        assertEquals(0.5f, ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN).getFloat(24 + 89 + 46));
+        assertEquals(2f, ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN).getFloat(24 + 89 + 50));
+        assertEquals(3, bytes[24 + 89 + 54]);
+        assertEquals("", fieldText(bytes, 1, 55, 34));
+        int row = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN).getInt(16);
+        assertEquals(0, bytes[row]);
+        assertEquals(0, bytes[row + 1], "failed row did not consume counter");
+        assertEquals(0f, ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN).getFloat(row + 4));
+        assertEquals(0x80000001, ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN).getInt(row + 8));
+        assertEquals(5, new CustomBinaryLogEntry("signed",
+                new ScalarIniField("signed", 0, "", FieldType.INT, 1, "0", 0),
+                ByteOrder.BIG_ENDIAN).getByteSize());
+    }
+
+    @Test
+    void unitsArePaddedToTenBytesBeforeTheStyleByte() throws IOException {
+        CustomBinaryLogEntry nine = new CustomBinaryLogEntry("nine",
+                new ScalarIniField("nine", 0, "123456789", FieldType.UINT8, 1, "0", 0),
+                ByteOrder.BIG_ENDIAN);
+        CustomBinaryLogEntry ten = new CustomBinaryLogEntry("ten",
+                new ScalarIniField("ten", 1, "1234567890", FieldType.UINT8, 1, "0", 0),
+                ByteOrder.BIG_ENDIAN);
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        BinarySensorLog<CustomBinaryLogEntry> log = new BinarySensorLog<>(ignored -> 0.0,
+                java.util.Arrays.asList(nine, ten), output);
+        log.close();
+
+        byte[] bytes = output.toByteArray();
+        assertEquals("123456789", fieldText(bytes, 1, 35, 10));
+        assertEquals(0, bytes[24 + 89 + 44], "short units are NUL padded");
+        assertEquals(0, bytes[24 + 89 + 45], "style byte is explicit");
+        assertEquals("1234567890", fieldText(bytes, 2, 35, 10));
+        assertEquals(0, bytes[24 + 2 * 89 + 45]);
+    }
 
     @Test
     void checkedWriterPropagatesOpenAndRowFailures() throws IOException {

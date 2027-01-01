@@ -38,5 +38,21 @@ public interface BinaryLogEntry {
         return 1;
     }
 
+    default float getTransform() {
+        return 0;
+    }
+
+    default int getPrecision() {
+        return 2;
+    }
+
+    default int getStyle() {
+        return 0;
+    }
+
+    default String getCategoryName() {
+        return getCategory().getName();
+    }
+
     void writeToLog(DataOutputStream dos, double value) throws IOException;
 }

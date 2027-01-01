@@ -308,7 +308,8 @@ public class IniFileReader {
                 return;
             } else if (isDatalogSection) {
                 if (first.equalsIgnoreCase("entry") && list.size() >= 3) {
-                    datalogEntries.add(new DatalogEntry(list.get(1), list.get(2)));
+                    datalogEntries.add(new DatalogEntry(list.get(1), list.get(2),
+                            list.size() >= 5 ? list.get(4) : null));
                 }
                 return;
             } else if (isPcVariablesSection) {
@@ -445,13 +446,15 @@ public class IniFileReader {
 
         switch (channelType) {
             case FIELD_TYPE_SCALAR: {
-                FieldType scalarType = FieldType.parseTs(list.get(2));
+                String typeName = list.get(2);
+                FieldType scalarType = FieldType.parseTs(typeName);
                 String unit = list.size() > 4 ? list.get(4) : "";
                 int offset = Integer.parseInt(list.get(3));
                 // Output channel format: name = scalar, type, offset, units, scale, translate
                 double multiplier = list.size() > 5 ? IniField.parseDouble(list.get(5)) : 1.0;
                 double translate = list.size() > 6 ? IniField.parseDouble(list.get(6)) : 0.0;
-                allOutputChannels.put(name, new ScalarIniField(name, offset, unit, scalarType, multiplier, "0", translate));
+                allOutputChannels.put(name, new ScalarIniField(name, offset, unit, scalarType, multiplier, "0", translate,
+                        typeName.equalsIgnoreCase("u32")));
                 break;
             }
             case FIELD_TYPE_BITS: {

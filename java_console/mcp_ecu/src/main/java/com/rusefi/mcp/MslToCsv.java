@@ -1,24 +1,21 @@
 package com.rusefi.mcp;
 
+import com.rusefi.logview.MlgReader;
+
 import java.io.BufferedInputStream;
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
-import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
-import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.util.ArrayList;
-import java.util.List;
 import java.util.Locale;
 
 /**
  * Host-side MLVLG v2 / text TunerStudio MSL converter.
- * Binary decoding is adapted from misc/mlg2csv/MlgToCsv.java on at32-vovansss;
  * CSV columns follow unit_tests/test-framework/msl_to_csv.cpp (logged fields only).
  */
 public final class MslToCsv {
@@ -73,113 +70,22 @@ public final class MslToCsv {
         }
     }
 
-    private static final class Field {
-        final int type;
-        final int size;
-        final String name;
-        final String units;
-        final float scale;
-        final float transform;
-        final int digits;
-
-        Field(byte[] descriptor) throws IOException {
-            ByteBuffer data = ByteBuffer.wrap(descriptor);
-            type = descriptor[0] & 0xff;
-            switch (type) {
-                case 0: case 1: size = 1; break;
-                case 2: case 3: size = 2; break;
-                case 4: case 5: case 7: size = 4; break;
-                case 6: size = 8; break;
-                default: throw new IOException("Unsupported MLG scalar type: " + type);
-            }
-            name = cstr(descriptor, 1, 34);
-            units = cstr(descriptor, 35, 10);
-            scale = data.getFloat(46);
-            transform = data.getFloat(50);
-            digits = Math.max(0, Math.min(12, descriptor[54]));
-            if (!Float.isFinite(scale) || !Float.isFinite(transform)) {
-                throw new IOException("Invalid scale/transform for " + name);
-            }
-        }
-
-        double readScaledValue(ByteBuffer data) {
-            double raw;
-            switch (type) {
-                case 0: raw = data.get() & 0xff; break;
-                case 1: raw = data.get(); break;
-                case 2: raw = data.getShort() & 0xffff; break;
-                case 3: raw = data.getShort(); break;
-                case 4: raw = Integer.toUnsignedLong(data.getInt()); break;
-                case 5: raw = data.getInt(); break;
-                case 6: raw = data.getLong(); break;
-                case 7: raw = data.getFloat(); break;
-                default: throw new IllegalStateException("Unsupported type " + type);
-            }
-            return (raw + transform) * scale;
-        }
-    }
-
     private static Result convertBinary(InputStream source, BufferedWriter out, Path target) throws IOException {
-        DataInputStream in = new DataInputStream(source);
-        byte[] header = new byte[24];
-        in.readFully(header);
-        ByteBuffer h = ByteBuffer.wrap(header);
-        if (header[5] != 0 || h.getShort(6) != 2) {
-            throw new IOException("Only MLVLG version 2 is supported");
-        }
-        long dataBegin = Integer.toUnsignedLong(h.getInt(16));
-        int recordLength = Short.toUnsignedInt(h.getShort(20));
-        int fieldCount = Short.toUnsignedInt(h.getShort(22));
-        long metadataEnd = 24L + 89L * fieldCount;
-        if (fieldCount == 0 || dataBegin < metadataEnd) {
-            throw new IOException("Invalid MLG header offsets/field count");
-        }
-        List<Field> fields = new ArrayList<>();
-        List<String> headings = new ArrayList<>();
-        int expectedLength = 0;
+        MlgReader reader = new MlgReader(source);
+        int fieldCount = reader.fieldCount();
+        String[] headings = new String[fieldCount];
         for (int i = 0; i < fieldCount; i++) {
-            byte[] descriptor = new byte[89];
-            in.readFully(descriptor);
-            Field field = new Field(descriptor);
-            fields.add(field);
-            headings.add(heading(field.name, field.units));
-            expectedLength += field.size;
+            MlgReader.Field field = reader.field(i);
+            headings[i] = heading(field.name, field.unit);
         }
-        if (expectedLength != recordLength) {
-            throw new IOException("MLG record length does not match field descriptors");
-        }
-        long remaining = dataBegin - metadataEnd;
-        byte[] info = new byte[8192];
-        while (remaining > 0) {
-            int length = (int) Math.min(remaining, info.length);
-            in.readFully(info, 0, length);
-            remaining -= length;
-        }
-        writeRow(out, headings.toArray(new String[0]));
-        byte[] payload = new byte[recordLength];
+        writeRow(out, headings);
+        double[] values = new double[fieldCount];
+        String[] row = new String[fieldCount];
         long records = 0;
-        int blockType;
-        while ((blockType = in.read()) != -1) {
-            if (blockType != 0) {
-                throw new IOException("Unsupported MLG block type " + blockType + " at record " + records);
-            }
-            in.readUnsignedByte(); // rolling counter
-            in.readUnsignedShort(); // no synthetic time column: preserve the logged fields
-            in.readFully(payload);
-            int checksum = in.readUnsignedByte();
-            int sum = 0;
-            for (byte value : payload) {
-                sum += value & 0xff;
-            }
-            if ((sum & 0xff) != checksum) {
-                throw new IOException("MLG checksum mismatch at record " + records);
-            }
-            ByteBuffer values = ByteBuffer.wrap(payload);
-            String[] row = new String[fieldCount];
+        while (reader.readRow(values)) {
             for (int i = 0; i < fieldCount; i++) {
-                Field field = fields.get(i);
-                double value = field.readScaledValue(values);
-                row[i] = Double.isNaN(value) ? "" : String.format(Locale.ROOT, "%." + field.digits + "f", value);
+                row[i] = Double.isNaN(values[i]) ? "" :
+                        String.format(Locale.ROOT, "%." + reader.field(i).digits + "f", values[i]);
             }
             writeRow(out, row);
             records++;
@@ -228,14 +134,6 @@ public final class MslToCsv {
             records++;
         }
         return new Result(target, "msl", records, names.length);
-    }
-
-    private static String cstr(byte[] data, int offset, int length) {
-        int end = offset;
-        while (end < offset + length && data[end] != 0) {
-            end++;
-        }
-        return new String(data, offset, end - offset, StandardCharsets.US_ASCII);
     }
 
     private static String heading(String name, String units) {

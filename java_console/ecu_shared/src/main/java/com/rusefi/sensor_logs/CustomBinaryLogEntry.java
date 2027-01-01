@@ -18,11 +18,17 @@ public class CustomBinaryLogEntry implements BinaryLogEntry {
     private final IniField field;
     /** [tag:image_byte_order] byte order of the output channel block, as declared by the ini */
     private final ByteOrder byteOrder;
+    private final int precision;
 
     public CustomBinaryLogEntry(String name, IniField field, ByteOrder byteOrder) {
+        this(name, field, byteOrder, 2);
+    }
+
+    CustomBinaryLogEntry(String name, IniField field, ByteOrder byteOrder, int precision) {
         this.name = name;
         this.field = field;
         this.byteOrder = byteOrder;
+        this.precision = precision;
     }
 
     @Override
@@ -41,6 +47,11 @@ public class CustomBinaryLogEntry implements BinaryLogEntry {
     }
 
     @Override
+    public String getCategoryName() {
+        return "";
+    }
+
+    @Override
     public String getUnit() {
         return field instanceof ScalarIniField ? ((ScalarIniField) field).getUnits() : "";
     }
@@ -49,7 +60,7 @@ public class CustomBinaryLogEntry implements BinaryLogEntry {
     public int getByteSize() {
         switch (getLogType()) {
             case UINT8:
-                return 0; // Wait, Sensor.java says 0 for UINT8. Is that right?
+                return 0;
             case INT8:
                 return 1;
             case UINT16:
@@ -57,7 +68,8 @@ public class CustomBinaryLogEntry implements BinaryLogEntry {
             case INT16:
                 return 3;
             case INT:
-                return 4;
+                // Extracted bit ranges are unsigned, including full-width flags.
+                return field instanceof EnumIniField || ((ScalarIniField) field).isUnsigned32() ? 4 : 5;
             case FLOAT:
                 return 7;
             default:
@@ -68,6 +80,16 @@ public class CustomBinaryLogEntry implements BinaryLogEntry {
     @Override
     public float getScale() {
         return field instanceof ScalarIniField ? (float) ((ScalarIniField) field).getMultiplier() : 1;
+    }
+
+    @Override
+    public float getTransform() {
+        return field instanceof ScalarIniField ? (float) ((ScalarIniField) field).getSerializationOffset() : 0;
+    }
+
+    @Override
+    public int getPrecision() {
+        return precision;
     }
 
     @Override
@@ -85,7 +107,7 @@ public class CustomBinaryLogEntry implements BinaryLogEntry {
                 dos.writeShort((int) value);
                 return;
             case INT:
-                dos.writeInt((int) value);
+                dos.writeInt((int) (long) value);
                 return;
             default:
                 throw new UnsupportedOperationException("type " + getLogType());
@@ -99,6 +121,9 @@ public class CustomBinaryLogEntry implements BinaryLogEntry {
     public double getValue(byte[] response) {
         ByteBuffer bb = ISensorHolder.getByteBuffer(response, getName(), field.getOffset(), field.getSize(), byteOrder);
         if (field instanceof ScalarIniField) {
+            if (((ScalarIniField) field).isUnsigned32()) {
+                return Integer.toUnsignedLong(bb.getInt());
+            }
             return ((ScalarIniField) field).getType().readRawValue(bb);
         }
 

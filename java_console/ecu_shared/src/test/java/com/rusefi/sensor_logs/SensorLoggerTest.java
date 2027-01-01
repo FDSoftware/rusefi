@@ -1,5 +1,6 @@
 package com.rusefi.sensor_logs;
 
+import com.opensr5.ini.DatalogEntry;
 import com.opensr5.ini.IniFileModel;
 import com.opensr5.ini.field.EnumIniField;
 import com.opensr5.ini.field.IniField;
@@ -57,6 +58,64 @@ class SensorLoggerTest {
         assertEquals("Time", readFieldName(data, 0));
         assertEquals("RPM", readFieldName(data, 1));
         assertEquals(1234, data.getShort(data.getInt(16) + ROW_HEADER));
+    }
+
+    @Test
+    void datalogPrecisionPreservesFixedFormatsAndFallsBackForUnknownFormats() {
+        assertEquals(0, new DatalogEntry("rpm", "RPM", "%04d").getPrecision());
+        assertEquals(4, new DatalogEntry("rpm", "RPM", "%8.4f").getPrecision());
+        assertEquals(12, new DatalogEntry("rpm", "RPM", "%.14f").getPrecision());
+        assertEquals(2, new DatalogEntry("rpm", "RPM", "%g").getPrecision());
+        assertEquals(2, new DatalogEntry("rpm", "RPM").getPrecision());
+    }
+
+    @Test
+    void preservesOutputOnlyUnsigned32TranslationPrecisionAndBlankCategory() throws Exception {
+        String text = "[MegaTune]\nsignature = test\n[Constants]\nendianness = big\npageSize = 0\n"
+                + "pageReadCommand = R\nochBlockSize = 8\n"
+                + "[OutputChannels]\nunsignedValue = scalar, U32, 0, \"unit\", 0.5, 2\n"
+                + "signedValue = scalar, S32, 4, \"unit\", 1, 0\n"
+                + "[Datalog]\nentry = unsignedValue, \"Unsigned\", float, \"%.3f\"\n"
+                + "entry = signedValue, \"Signed\", int, \"%d\"\n";
+        Path iniPath = tempDir.resolve("u32.ini");
+        Files.writeString(iniPath, text);
+        IniFileModel ini = IniFileReaderUtil.readIniFile(iniPath.toString());
+        java.util.List<CustomBinaryLogEntry> entries = SensorLogger.getOutputChannels(ini);
+        CustomBinaryLogEntry unsigned = entries.get(0);
+        CustomBinaryLogEntry signed = entries.get(1);
+        assertEquals(FieldType.INT, FieldType.parseTs("U32"), "shared tune/config type parsing stays unchanged");
+        assertEquals(4, unsigned.getByteSize(), "MLG U32 type");
+        assertEquals(5, signed.getByteSize(), "MLG S32 type");
+        byte[] response = {0, (byte) 0x80, 0, 0, 1, -1, -1, -1, -1};
+        assertEquals(0x80000001L, unsigned.getValue(response));
+        assertEquals(-1, signed.getValue(response));
+
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        BinarySensorLog<CustomBinaryLogEntry> log = new BinarySensorLog<>(
+                entry -> entry.getValue(response), entries, output);
+        log.writeSensorLogLineChecked();
+        log.close();
+        ByteBuffer data = ByteBuffer.wrap(output.toByteArray()).order(ByteOrder.BIG_ENDIAN);
+        assertEquals(3, data.getShort(22));
+        assertEquals(3, data.get(24 + 89 + 54));
+        assertEquals(0, data.get(24 + 2 * 89 + 54));
+        assertEquals(2f, data.getFloat(24 + 89 + 50));
+        assertEquals(0f, data.getFloat(24 + 2 * 89 + 50));
+        for (int i = 0; i < 34; i++) {
+            assertEquals(0, data.get(24 + 89 + 55 + i), "category fallback is blank rather than invented");
+        }
+        int row = data.getInt(16);
+        assertEquals(0x80000001, data.getInt(row + ROW_HEADER));
+        assertEquals(-1, data.getInt(row + ROW_HEADER + 4));
+
+        EnumIniField fullWidthBits = new EnumIniField("allFlags", 0, FieldType.INT,
+                new EnumIniField.EnumKeyValueMap(Collections.emptyMap()), 0, 31);
+        CustomBinaryLogEntry flags = new CustomBinaryLogEntry("allFlags", fullWidthBits, ByteOrder.BIG_ENDIAN);
+        assertEquals(4, flags.getByteSize(), "extracted 32-bit flags are unsigned");
+        assertEquals(0xFFFFFFFFL, flags.getValue(new byte[]{0, -1, -1, -1, -1}));
+        ByteArrayOutputStream flagBytes = new ByteArrayOutputStream();
+        flags.writeToLog(new java.io.DataOutputStream(flagBytes), flags.getValue(new byte[]{0, -1, -1, -1, -1}));
+        assertEquals(0xFFFFFFFF, ByteBuffer.wrap(flagBytes.toByteArray()).order(ByteOrder.BIG_ENDIAN).getInt());
     }
 
     /** [tag:image_byte_order] output channel bytes are in the byte order declared by the controller's ini */
